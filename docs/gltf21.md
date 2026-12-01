@@ -32,6 +32,35 @@ Python `playground/gltf_loader.py`, Web `playground_web/src/glb.ts`).
   `dynamic_splat_gltf.py` now use the shared GLBv2/v3 parser (`read_glb_json_and_buffer0`).
 - Web: accessors read from the referenced buffer with `byteStride`; splats skipped when all owner nodes hidden.
 
+## Phase 2 support matrix
+
+Conformance: `tests/fixtures/gltf-2.1/` (synced by `scripts/sync_gltf21_fixtures.py`, source commit in
+`SOURCE_COMMIT`) is loaded entry-by-entry by every engine (pytest `test_gltf21_fixtures.py`, cargo
+`gltf21_fixtures_test`, C++ `gltf21_test`, Web `npm run test:glb`).
+
+| Feature | C++ | Rust | Python | Web |
+| --- | --- | --- | --- | --- |
+| External assets (`files` uri / data URL / bufferView, `aliases`, cycle + depth guard) | yes | yes | yes | yes |
+| Per-node distinct instances of nested default scene (transform/visibility/lights compose) | yes | yes | yes | yes |
+| Shared geometry across instances | CPU/GPU mesh+material shared; RT bakes world-space (no BLAS sharing) | CPU shared; RT bakes (no BLAS sharing) | shared meshes/materials | GPU meshes/materials shared |
+| `shapes`, `node.boundingVolume` + conservative world AABB | yes (+wireframe helper, no overlay) | yes | yes | yes (+ wireframe overlay toggle) |
+| Frustum culling with bounding volumes | engine has none | engine has none | none | engine has none |
+| `uniqueIds` uid -> object lookup | yes (+ ImGui tree) | yes | yes | yes |
+| float16 / float64 / int32 accessors | yes | yes | yes | yes |
+| int64 / uint64 accessors | float + warning | float + warning | float + warning | float + warning |
+| fp16/f64/normalized splat attributes | yes | yes | harness + dynamic splats | yes |
+
+Semantics: nested asset with no scenes/default scene attaches nothing (top-level orphan fallback unchanged);
+aliases apply only to the nested asset they are declared for and resolve in the declaring parent; embedded
+(data URL / bufferView) assets resolve relative URIs against the parent's base; each unique file is loaded once;
+cycles raise "cycle". Invalid documents raise: externalAsset together with mesh, forbidden/empty uid characters,
+unresolvable uid pointers, bounding-volume shapes other than box/sphere.
+
+Gaps: splats inside nested assets are ignored (C++/Rust/Web warn or skip); external image *files* unsupported in
+C++; sparse overrides ignored for the new component types; nested uniqueIds are not exposed (per-asset namespace);
+no BLAS instancing in the RT renderers (would need shader/SBT changes untestable here); no debug overlay in C++/Rust
+(no line pipeline).
+
 ## Known gaps / out of scope
-External assets/URIs, uniqueIds, shapes/boundingVolume, new component types beyond quantization, sparse accessors for
+Sparse accessors for
 vertex attributes, per-texture `texCoord` mixing (one UV slot in all engines), COLOR_n in materials, chunk-encoding decoders.
