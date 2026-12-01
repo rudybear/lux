@@ -99,11 +99,15 @@ def _read_accessor(gltf: dict, bin_data: bytes, index: int) -> np.ndarray:
     """
     a = gltf["accessors"][index]
     n = _NCOMP[a["type"]]
-    dtype = {_FLOAT: np.float32, _UINT: np.uint32}[a["componentType"]]
+    dtype = {_FLOAT: np.float32, _UINT: np.uint32}.get(a["componentType"], np.float32)
     if "bufferView" in a:
-        bv = gltf["bufferViews"][a["bufferView"]]
-        offset = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
-        out = np.frombuffer(bin_data, dtype, count=a["count"] * n, offset=offset).reshape(a["count"], n).copy()
+        # float16/float64/int32/normalized ints (2.1 component types) decode to float32.
+        from gltf_loader import read_accessor_dict
+        out = read_accessor_dict(gltf, bin_data, index)
+        if a["componentType"] == _UINT:
+            out = np.frombuffer(bin_data, np.uint32, count=a["count"] * n,
+                                offset=gltf["bufferViews"][a["bufferView"]].get("byteOffset", 0)
+                                + a.get("byteOffset", 0)).reshape(a["count"], n).copy()
     else:
         # No bufferView: dense base is implicitly zero (valid glTF for a
         # sparse accessor -- required for morph-target deltas on gaussians

@@ -214,14 +214,11 @@ def load_splat_glb(path: Path) -> dict:
     buffer_views = gltf['bufferViews']
 
     def read_accessor(idx):
-        acc = accessors[idx]
-        bv = buffer_views[acc['bufferView']]
-        offset = bv.get('byteOffset', 0) + acc.get('byteOffset', 0)
-        count = acc['count']
-        components = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}[acc['type']]
-        arr = np.frombuffer(bin_data, dtype=np.float32,
-                            count=count * components, offset=offset)
-        return arr.reshape(count, components) if components > 1 else arr.copy()
+        # All glTF component types (float32 splat data, float16/float64 and normalized ints
+        # from 2.1 / KHR_accessor_* drafts) decode to float32.
+        from gltf_loader import read_accessor_dict
+        arr = read_accessor_dict(gltf, bin_data, idx)
+        return arr if arr.shape[1] > 1 else arr.reshape(-1).copy()
 
     # -----------------------------------------------------------------------
     # Scan all meshes for POINTS primitives (splats) and non-POINTS (mesh)

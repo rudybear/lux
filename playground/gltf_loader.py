@@ -63,6 +63,24 @@ class GltfMaterial:
 
 
 @dataclass
+class GltfShape:
+    """glTF 2.1 shape (top-level `shapes`). `params` holds the sub-object with spec defaults applied."""
+    name: str
+    type: str
+    params: dict = field(default_factory=dict)
+    mesh: int = -1          # glTF mesh index for "mesh"/"convexMesh" shapes (top-level asset only)
+
+
+@dataclass
+class GltfBoundingVolume:
+    """node.boundingVolume: a box/sphere shape plus a local TRS (relative to the node)."""
+    shape: int
+    translation: tuple = (0.0, 0.0, 0.0)
+    rotation: tuple = (0.0, 0.0, 0.0, 1.0)   # xyzw
+    scale: tuple = (1.0, 1.0, 1.0)
+
+
+@dataclass
 class GltfNode:
     """Scene graph node."""
     name: str
@@ -76,6 +94,8 @@ class GltfNode:
     parent: int = -1
     visible: bool = True           # node's own visibility (core 2.1 `visible` AND KHR_node_visibility)
     effective_visible: bool = True # own && all ancestors (computed by flatten_scene)
+    bounding_volume: Optional["GltfBoundingVolume"] = None
+    external_asset: int = -1       # externalAssets index this node instantiates (-1 = none)
 
 
 @dataclass
@@ -124,6 +144,21 @@ class GltfScene:
     # {"node": int, "times": ndarray, "values": ndarray(bool)}. Parsed only; the
     # playground has no animation playback.
     visibility_animations: list = field(default_factory=list)
+    shapes: list = field(default_factory=list)          # GltfShape (top-level asset's `shapes`)
+    # uniqueIds: uid -> GltfUniqueId (top-level asset only; each nested asset has its own namespace)
+    unique_ids: dict = field(default_factory=dict)
+    # number of nodes that instantiated an external asset (all nesting levels)
+    external_asset_instances: int = 0
+
+
+@dataclass
+class GltfUniqueId:
+    """A resolved `uniqueIds` entry. `obj` is the engine object for nodes (GltfNode), meshes
+    (list[GltfMesh], one per primitive), materials, cameras, lights and shapes; otherwise the
+    raw JSON value the pointer resolves to."""
+    uid: str
+    pointer: str
+    obj: object = None
 
 
 @dataclass
@@ -180,38 +215,98 @@ def flatten_scene(scene: GltfScene) -> list[DrawItem]:
 # glTF loading
 # ===========================================================================
 
+_MAX_EXTERNAL_ASSET_DEPTH = 32
+
+
 def load_gltf(path: Path) -> GltfScene:
     """Load a .glb or .gltf file into a GltfScene.
 
     The container (.gltf JSON, GLBv2, GLBv3) and buffers are resolved by this
-    module (see parse_glb / resolve_buffers); pygltflib models the JSON.
+    module (see parse_glb / resolve_buffers); pygltflib models the JSON. glTF 2.1
+    external assets (`files` / `externalAssets` / `node.externalAsset`) are loaded
+    recursively and instantiated under their referencing nodes.
     """
+    path = Path(path)
+    ctx = _LoadCtx()
+    return _load_asset_bytes(path.read_bytes(), _Resolver(path.parent), ctx,
+                             key=str(path.resolve()), nested=False)
+
+
+class _Resolver:
+    """Resolves URIs of one asset against its base directory, honoring the
+    `aliases` its referencing file declared (aliases are not inherited)."""
+
+    def __init__(self, base_dir: Path, aliases: Optional[dict] = None):
+        self.base_dir = Path(base_dir)
+        self.aliases = aliases or {}   # uri -> zero-arg callable -> (bytes, base_dir, key) | None
+
+    def read(self, uri: str):
+        """-> (bytes, base_dir_of_resource, identity_key) or None when unreadable."""
+        if uri.startswith("data:"):
+            data = _decode_data_uri(uri)
+            if data is None:
+                return None
+            import hashlib
+            return data, self.base_dir, "data:" + hashlib.sha1(data).hexdigest()
+        if uri in self.aliases:
+            return self.aliases[uri]()
+        from urllib.parse import unquote
+        f = (self.base_dir / unquote(uri))
+        if not f.is_file():
+            return None
+        return f.read_bytes(), f.parent, str(f.resolve())
+
+
+class _LoadCtx:
+    def __init__(self):
+        self.stack: list = []     # identity keys of assets currently being loaded
+        self.cache: dict = {}     # identity key -> GltfScene (alias-free nested loads only)
+
+
+def _load_asset_bytes(raw_bytes: bytes, resolver: "_Resolver", ctx: "_LoadCtx",
+                      key: str, nested: bool) -> GltfScene:
+    import hashlib
+    ident = (key, hashlib.sha1(raw_bytes).hexdigest())
+    if ident in ctx.stack:
+        chain = " -> ".join(k for k, _ in ctx.stack[ctx.stack.index(ident):] + [ident])
+        raise GltfLoadError(f"external asset cycle: {chain}")
+    if len(ctx.stack) >= _MAX_EXTERNAL_ASSET_DEPTH:
+        raise GltfLoadError("external asset nesting too deep (cycle?)")
+    ctx.stack.append(ident)
+    try:
+        return _load_asset(raw_bytes, resolver, ctx, nested)
+    finally:
+        ctx.stack.pop()
+
+
+def _load_asset(raw_bytes: bytes, resolver: "_Resolver", ctx: "_LoadCtx", nested: bool) -> GltfScene:
     try:
         from pygltflib import GLTF2
     except ImportError:
         raise ImportError("pygltflib is required for glTF loading: pip install pygltflib")
 
-    path = Path(path)
-    raw_bytes = path.read_bytes()
     chunks = None
     glb_version = 0
     if raw_bytes[:4] == b"glTF":
         raw, chunks, glb_version = parse_glb(raw_bytes)
     else:
         raw = json.loads(raw_bytes.decode("utf-8"))
-    buffers = resolve_buffers(raw, chunks, glb_version, path.parent)
+    buffers = resolve_buffers(raw, chunks, glb_version, resolver.base_dir, resolver=resolver)
+    _validate_21_structure(raw)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         gltf = GLTF2.from_dict(raw)
     gltf._lux_raw = raw
     gltf._lux_buffers = buffers
+    gltf._lux_resolver = resolver
 
     min_version = (raw.get("asset") or {}).get("minVersion")
     gated = version_at_least(min_version, (2, 1))
     gltf._lux_gated = gated
     raw_materials = raw.get("materials") or []
     scene = GltfScene(min_version=min_version)
+    scene._parent_buffers = buffers
 
     # --- Load materials ---
     if gltf.materials:
@@ -342,6 +437,10 @@ def load_gltf(path: Path) -> GltfScene:
                 camera_index=node.camera if node.camera is not None else -1,
                 children=list(node.children) if node.children else [],
                 visible=_node_visible(raw_nodes[i] if i < len(raw_nodes) else {}, gated),
+                bounding_volume=_parse_bounding_volume(raw_nodes[i] if i < len(raw_nodes) else {}),
+                external_asset=(raw_nodes[i].get("externalAsset", -1)
+                                if i < len(raw_nodes) and isinstance(raw_nodes[i].get("externalAsset"), int)
+                                else -1),
             )
             # Check for light extension on node
             if hasattr(node, 'extensions') and node.extensions:
@@ -362,6 +461,9 @@ def load_gltf(path: Path) -> GltfScene:
     if gltf.scenes and gltf.scene is not None:
         gltf_scene = gltf.scenes[gltf.scene]
         scene.root_nodes = list(gltf_scene.nodes) if gltf_scene.nodes else []
+    elif nested:
+        # External asset without a default scene attaches nothing (spec: Referencing External Assets).
+        scene.root_nodes = []
     elif scene.nodes:
         # Find orphan nodes (no parent)
         scene.root_nodes = [
@@ -398,6 +500,12 @@ def load_gltf(path: Path) -> GltfScene:
                 glight.inner_cone_angle = spot.get("innerConeAngle", 0.0)
                 glight.outer_cone_angle = spot.get("outerConeAngle", math.pi / 4)
             scene.lights.append(glight)
+
+    scene.shapes = _parse_shapes(raw)
+    if not nested:
+        scene.unique_ids = _resolve_unique_ids(raw, scene)
+    _instantiate_external_assets(raw, scene, resolver, ctx)
+    del scene._parent_buffers
 
     # Lights attached only to effectively-invisible nodes are not rendered
     # (spec Visibility). Computed once at load; animated `visible` is parse-only here.
@@ -507,6 +615,12 @@ def _load_texture_image(gltf, texture_index: int) -> Optional[np.ndarray]:
         img_bytes = bytes(data[offset:offset + bv.byteLength])
     elif img_info.uri and img_info.uri.startswith("data:"):
         img_bytes = _decode_data_uri(img_info.uri)
+    elif img_info.uri:
+        res = (getattr(gltf, "_lux_resolver", None) or _Resolver(Path("."))).read(img_info.uri)
+        if res is None:
+            warnings.warn(f"external image not found: {img_info.uri}")
+        else:
+            img_bytes = res[0]
     if img_bytes is None:
         return None
 
@@ -607,44 +721,72 @@ def mesh_vertex_data_for_material(mesh: GltfMesh, material: Optional[GltfMateria
 
 _COMPONENT_DTYPES = {
     5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16,
-    5125: np.uint32, 5126: np.float32,
+    5124: np.int32, 5125: np.uint32, 5126: np.float32,
+    # glTF 2.1 / KHR_accessor_float16 / KHR_accessor_float64 draft component types
+    5130: np.float64, 5131: np.float16, 5134: np.int64, 5135: np.uint64,
 }
 
 
-def _read_accessor_array(gltf, accessor_index: int) -> np.ndarray:
-    """Read an accessor as float32 (count, components).
+def decode_accessor(data: bytes, component_type: int, type_name: str, count: int,
+                    byte_offset: int = 0, byte_stride: Optional[int] = None,
+                    normalized: bool = False) -> np.ndarray:
+    """Decode `count` accessor elements from `data` into float32 (count, components).
 
-    Non-normalized integers convert by value; normalized integers use the glTF
-    formulas (signed: max(c / max, -1), unsigned: c / max). Sparse accessors and
-    missing bufferViews yield zeros (+ sparse overrides are not applied).
+    Handles every glTF component type including the 2.1 additions: int32 (5124),
+    float64 (5130), float16 (5131) and int64/uint64 (5134/5135, converted to float with a
+    warning: values beyond 2**24 lose precision). Normalized integers use the glTF
+    formulas (signed: max(c/max, -1), unsigned: c/max); normalized is ignored for
+    float/int32/int64 types (the spec forbids it).
     """
+    ncomp = _component_count(type_name)
+    dtype = np.dtype(_COMPONENT_DTYPES.get(component_type, np.float32)).newbyteorder("<")
+    if component_type in (5134, 5135):
+        warnings.warn("64-bit integer accessor (componentType %d) converted to float32; precision may be lost"
+                      % component_type)
+    elem_bytes = dtype.itemsize * ncomp
+    stride = byte_stride or elem_bytes
+    if stride == elem_bytes:
+        arr = np.frombuffer(data, dtype=dtype, count=count * ncomp, offset=byte_offset).reshape(count, ncomp)
+    else:
+        arr = np.empty((count, ncomp), dtype=dtype)
+        for i in range(count):
+            arr[i] = np.frombuffer(data, dtype=dtype, count=ncomp, offset=byte_offset + i * stride)
+    arr = arr.astype(np.float64)
+    if normalized and dtype.kind in "iu" and component_type in (5120, 5121, 5122, 5123):
+        if dtype.kind == "i":
+            arr = np.maximum(arr / float(np.iinfo(dtype).max), -1.0)
+        else:
+            arr = arr / float(np.iinfo(dtype).max)
+    return arr.astype(np.float32)
+
+
+def _read_accessor_array(gltf, accessor_index: int) -> np.ndarray:
+    """Read an accessor as float32 (count, components). See `decode_accessor`.
+    Sparse accessors and missing bufferViews yield zeros (sparse overrides are not applied)."""
     acc = gltf.accessors[accessor_index]
     ncomp = _component_count(acc.type)
-    dtype = np.dtype(_COMPONENT_DTYPES.get(acc.componentType, np.float32)).newbyteorder("<")
     if acc.bufferView is None:
         return np.zeros((acc.count, ncomp), dtype=np.float32)
     bv = gltf.bufferViews[acc.bufferView]
     data = _buffer_bytes(gltf, bv.buffer)
     if data is None:
         return np.zeros((acc.count, ncomp), dtype=np.float32)
-    offset = (bv.byteOffset or 0) + (acc.byteOffset or 0)
-    esize = dtype.itemsize
-    elem_bytes = esize * ncomp
-    stride = getattr(bv, "byteStride", None) or elem_bytes
-    if stride == elem_bytes:
-        flat = np.frombuffer(data, dtype=dtype, count=acc.count * ncomp, offset=offset)
-        arr = flat.reshape(acc.count, ncomp)
-    else:
-        arr = np.empty((acc.count, ncomp), dtype=dtype)
-        for i in range(acc.count):
-            arr[i] = np.frombuffer(data, dtype=dtype, count=ncomp, offset=offset + i * stride)
-    arr = arr.astype(np.float32 if dtype.kind == "f" else np.float64)
-    if dtype.kind != "f" and acc.normalized:
-        if dtype.kind == "i":
-            arr = np.maximum(arr / float(np.iinfo(dtype).max), -1.0)
-        else:
-            arr = arr / float(np.iinfo(dtype).max)
-    return arr.astype(np.float32)
+    return decode_accessor(data, acc.componentType, acc.type, acc.count,
+                           (bv.byteOffset or 0) + (acc.byteOffset or 0),
+                           getattr(bv, "byteStride", None), bool(acc.normalized))
+
+
+def read_accessor_dict(gltf: dict, bin_data: bytes, index: int) -> np.ndarray:
+    """Dict-JSON flavour of `_read_accessor_array` for readers that hold raw glTF JSON +
+    one binary blob (splat / harness readers). Supports all component types; a missing
+    bufferView yields zeros."""
+    a = gltf["accessors"][index]
+    if "bufferView" not in a:
+        return np.zeros((a["count"], _component_count(a["type"])), dtype=np.float32)
+    bv = gltf["bufferViews"][a["bufferView"]]
+    return decode_accessor(bin_data, a["componentType"], a["type"], a["count"],
+                           bv.get("byteOffset", 0) + a.get("byteOffset", 0),
+                           bv.get("byteStride"), bool(a.get("normalized", False)))
 
 
 def _read_accessor_int(gltf, accessor_index: int) -> list[int]:
@@ -754,7 +896,7 @@ def parse_glb(data: bytes):
         if ctype == _CHUNK_JSON:
             if payload is None:
                 raise GltfLoadError(
-                    f"main glTF JSON chunk has unknown chunkEncoding 0x{enc:08X}; refusing file")
+                    f"main glTF JSON chunk has unknown chunk encoding 0x{enc:08X}; refusing file")
             if version == 2 and i != 0:
                 raise GltfLoadError("GLBv2: JSON chunk must be first")
             try:
@@ -771,7 +913,7 @@ def _decode_data_uri(uri: str) -> Optional[bytes]:
     return None
 
 
-def resolve_buffers(raw: dict, chunks, glb_version: int, base_dir: Path) -> list:
+def resolve_buffers(raw: dict, chunks, glb_version: int, base_dir: Path, resolver=None) -> list:
     """Return one bytes object (or None if unresolvable) per glTF buffer.
 
     Resolution order per buffer: `chunk` (GLB chunk index, any type), `uri`
@@ -791,24 +933,20 @@ def resolve_buffers(raw: dict, chunks, glb_version: int, base_dir: Path) -> list
             _, enc, payload = chunks[ci]
             if payload is None:
                 raise GltfLoadError(
-                    f"buffer {i} references chunk {ci} with unknown chunkEncoding 0x{enc:08X}; refusing")
+                    f"buffer {i} references chunk {ci} with unknown chunk encoding 0x{enc:08X}; refusing")
             data = payload
         elif b.get("uri") is not None:
             uri = b["uri"]
-            if uri.startswith("data:"):
-                data = _decode_data_uri(uri)
-            else:
-                from urllib.parse import unquote
-                f = Path(base_dir) / unquote(uri)
-                data = f.read_bytes() if f.exists() else None
-                if data is None:
-                    warnings.warn(f"external buffer not found: {f}")
+            res = (resolver or _Resolver(base_dir)).read(uri)
+            data = res[0] if res else None
+            if data is None and not uri.startswith("data:"):
+                warnings.warn(f"external buffer not found: {Path(base_dir) / uri}")
         elif i == 0 and chunks is not None:
             if glb_version == 3:
                 if len(chunks) < 2 or chunks[1][0] != _CHUNK_BIN:
                     raise GltfLoadError("buffer 0 has no chunk/uri but chunk 1 is not a BIN chunk")
                 if chunks[1][2] is None:
-                    raise GltfLoadError("implicit BIN chunk has unknown chunkEncoding; refusing")
+                    raise GltfLoadError("implicit BIN chunk has unknown chunk encoding; refusing")
                 data = chunks[1][2]
             else:
                 for ctype, _, payload in chunks[1:]:
@@ -835,6 +973,307 @@ def _buffer_bytes(gltf, buffer_index: int) -> Optional[bytes]:
     if buffer_index is None or not (0 <= buffer_index < len(bufs)):
         return None
     return bufs[buffer_index]
+
+
+# ===========================================================================
+# glTF 2.1: unique IDs, shapes, bounding volumes, external assets
+# ===========================================================================
+
+# Forbidden unique ID characters (spec "Unique IDs") plus control characters.
+_UID_FORBIDDEN = set('"#*,.:|?@<>{}[]/\\%')
+
+
+def resolve_json_pointer(root, pointer: str):
+    """RFC 6901 pointer lookup. Returns (found, value)."""
+    if pointer == "":
+        return True, root
+    if not pointer.startswith("/"):
+        return False, None
+    cur = root
+    for part in pointer[1:].split("/"):
+        import re
+        if re.search(r"~(?![01])", part):
+            return False, None
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, list):
+            if not re.fullmatch(r"0|[1-9][0-9]*", key) or int(key) >= len(cur):
+                return False, None
+            cur = cur[int(key)]
+        elif isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        else:
+            return False, None
+    return True, cur
+
+
+def _validate_21_structure(raw: dict) -> None:
+    """Hard errors for document-level 2.1 constructs (uniqueIds, files, external assets,
+    bounding volumes). Raises GltfLoadError with a message naming the problem."""
+    uids = raw.get("uniqueIds")
+    if uids is not None:
+        if not isinstance(uids, dict):
+            raise GltfLoadError("uniqueIds must be an object")
+        for uid, entry in uids.items():
+            if uid == "":
+                raise GltfLoadError("unique ID must not be an empty string")
+            bad = next((c for c in uid if c in _UID_FORBIDDEN or ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F), None)
+            if bad is not None:
+                raise GltfLoadError(f"unique ID {uid!r} contains a forbidden character {bad!r}")
+            ptr = entry.get("pointer") if isinstance(entry, dict) else None
+            if not isinstance(ptr, str) or ptr == "":
+                raise GltfLoadError(f"unique ID {uid!r}: pointer must be a non-empty string")
+            if ptr == "/uniqueIds" or ptr.startswith("/uniqueIds/"):
+                raise GltfLoadError(f"unique ID {uid!r}: pointer must not point into uniqueIds")
+            if not resolve_json_pointer(raw, ptr)[0]:
+                raise GltfLoadError(f"unique ID {uid!r}: pointer {ptr!r} does not resolve to an element of the asset")
+    files = raw.get("files") or []
+    for i, f in enumerate(files):
+        if not isinstance(f, dict) or not isinstance(f.get("mimeType"), str):
+            raise GltfLoadError(f"files[{i}] requires a mimeType")
+        if ("uri" in f) == ("bufferView" in f):
+            raise GltfLoadError(f"files[{i}] must define exactly one of uri or bufferView")
+        for a in f.get("aliases") or []:
+            if not (isinstance(a, dict) and isinstance(a.get("alias"), str)
+                    and isinstance(a.get("file"), int) and 0 <= a["file"] < len(files)):
+                raise GltfLoadError(f"files[{i}].aliases entries need a string alias and a valid file index")
+    eas = raw.get("externalAssets") or []
+    for i, ea in enumerate(eas):
+        fi = ea.get("file") if isinstance(ea, dict) else None
+        if not (isinstance(fi, int) and 0 <= fi < len(files)):
+            raise GltfLoadError(f"externalAssets[{i}].file does not reference an existing file")
+        if files[fi].get("mimeType") not in ("model/gltf+json", "model/gltf-binary"):
+            raise GltfLoadError(
+                f"externalAssets[{i}] file must have mimeType model/gltf+json or model/gltf-binary")
+    shapes = raw.get("shapes") or []
+    for i, n in enumerate(raw.get("nodes") or []):
+        if not isinstance(n, dict):
+            continue
+        if "externalAsset" in n:
+            ea = n["externalAsset"]
+            if not (isinstance(ea, int) and 0 <= ea < len(eas)):
+                raise GltfLoadError(f"nodes[{i}].externalAsset does not reference an existing externalAssets entry")
+            if "mesh" in n:
+                raise GltfLoadError(f"nodes[{i}]: a node must not define both externalAsset and mesh")
+        bv = n.get("boundingVolume")
+        if bv is not None:
+            si = bv.get("shape") if isinstance(bv, dict) else None
+            if not (isinstance(si, int) and 0 <= si < len(shapes)):
+                raise GltfLoadError(f"nodes[{i}].boundingVolume.shape does not reference an existing shape")
+            if shapes[si].get("type") not in ("box", "sphere"):
+                raise GltfLoadError(f"nodes[{i}].boundingVolume: shapes must be box or sphere")
+
+
+def _parse_bounding_volume(rnode: dict) -> Optional[GltfBoundingVolume]:
+    bv = rnode.get("boundingVolume")
+    if not isinstance(bv, dict) or not isinstance(bv.get("shape"), int):
+        return None
+    return GltfBoundingVolume(
+        shape=bv["shape"],
+        translation=tuple(bv.get("translation") or (0.0, 0.0, 0.0)),
+        rotation=tuple(bv.get("rotation") or (0.0, 0.0, 0.0, 1.0)),
+        scale=tuple(bv.get("scale") or (1.0, 1.0, 1.0)),
+    )
+
+
+_SHAPE_DEFAULTS = {
+    "sphere": {"radius": 0.5},
+    "box": {"size": [1.0, 1.0, 1.0]},
+    "cylinder": {"height": 2.0, "radiusTop": 0.5, "radiusBottom": 0.5},
+    "capsule": {"height": 1.0, "radiusTop": 0.5, "radiusBottom": 0.5},
+    "plane": {},   # sizeX/sizeZ absent = infinite
+}
+
+
+def _parse_shapes(raw: dict) -> list:
+    out = []
+    for i, sh in enumerate(raw.get("shapes") or []):
+        if not isinstance(sh, dict) or not isinstance(sh.get("type"), str):
+            raise GltfLoadError(f"shapes[{i}].type is required")
+        t = sh["type"]
+        sub = sh.get(t) if isinstance(sh.get(t), dict) else {}
+        if t in ("mesh", "convexMesh") and not isinstance(sh.get(t), dict):
+            raise GltfLoadError(f"shapes[{i}]: a {t} shape requires a {t} sub-object")
+        params = dict(_SHAPE_DEFAULTS.get(t, {}))
+        params.update(sub)
+        out.append(GltfShape(name=sh.get("name", f"shape_{i}"), type=t, params=params,
+                             mesh=sub.get("mesh", -1) if t in ("mesh", "convexMesh") else -1))
+    return out
+
+
+def bounding_volume_matrix(bv: GltfBoundingVolume) -> np.ndarray:
+    """Local 4x4 of a bounding volume's TRS (row-vector convention, like node.transform)."""
+    class _N:  # reuse _node_transform
+        matrix = None
+        translation = list(bv.translation)
+        rotation = list(bv.rotation)
+        scale = list(bv.scale)
+    return _node_transform(_N)
+
+
+def bounding_volume_world_aabb(scene: GltfScene, node_index: int):
+    """Conservative world-space AABB (min, max) of a node's bounding volume, or None.
+
+    The shape is transformed by bvTRS * nodeWorld; the result encloses the transformed shape even for
+    non-uniform scale / skew (box: all 8 corners; sphere: exact ellipsoid extents). Requires
+    `flatten_scene` to have computed `world_transform`.
+    """
+    node = scene.nodes[node_index]
+    bv = node.bounding_volume
+    if bv is None or not (0 <= bv.shape < len(scene.shapes)):
+        return None
+    shape = scene.shapes[bv.shape]
+    m = (bounding_volume_matrix(bv) @ node.world_transform).astype(np.float64)
+    if shape.type == "box":
+        half = np.array(shape.params["size"], dtype=np.float64) * 0.5
+        corners = np.array([[sx * half[0], sy * half[1], sz * half[2], 1.0]
+                            for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+        pts = (corners @ m)[:, :3]
+        return pts.min(axis=0), pts.max(axis=0)
+    if shape.type == "sphere":
+        r = float(shape.params["radius"])
+        c = m[3, :3]
+        ext = r * np.sqrt((m[:3, :3] ** 2).sum(axis=0))
+        return c - ext, c + ext
+    return None
+
+
+def _resolve_unique_ids(raw: dict, scene: GltfScene) -> dict:
+    out = {}
+    for uid, entry in (raw.get("uniqueIds") or {}).items():
+        ptr = entry["pointer"]
+        parts = ptr.strip("/").split("/")
+        obj = None
+        if len(parts) == 2 and parts[1].isdigit():
+            idx = int(parts[1])
+            table = {
+                "nodes": scene.nodes,
+                "meshes": [[scene.meshes[i] for i in ids] for ids in scene.mesh_primitives],
+                "materials": scene.materials,
+                "cameras": scene.cameras,
+                "shapes": scene.shapes,
+            }.get(parts[0])
+            if table is not None and idx < len(table):
+                obj = table[idx]
+        if obj is None:
+            obj = resolve_json_pointer(raw, ptr)[1]
+        out[uid] = GltfUniqueId(uid=uid, pointer=ptr, obj=obj)
+    return out
+
+
+def _file_entity(raw: dict, buffers: list, resolver: "_Resolver", file_index: int):
+    """Load files[file_index] -> (bytes, base_dir, identity_key) or None."""
+    f = raw["files"][file_index]
+    if "bufferView" in f:
+        views = raw.get("bufferViews") or []
+        bvi = f["bufferView"]
+        if not (isinstance(bvi, int) and 0 <= bvi < len(views)):
+            raise GltfLoadError(f"files[{file_index}].bufferView does not reference an existing bufferView")
+        bv = views[bvi]
+        data = buffers[bv["buffer"]] if bv.get("buffer", 0) < len(buffers) else None
+        if data is None:
+            return None
+        off = bv.get("byteOffset", 0)
+        blob = bytes(data[off:off + bv["byteLength"]])
+        import hashlib
+        # Embedded files resolve relative URIs against the parent's base.
+        return blob, resolver.base_dir, f"bufferView:{hashlib.sha1(blob).hexdigest()}"
+    return resolver.read(f["uri"])
+
+
+def _instantiate_external_assets(raw: dict, scene: GltfScene, resolver: "_Resolver", ctx: "_LoadCtx") -> None:
+    """For every node with `externalAsset`, load the referenced glTF (once per file) and attach copies
+    of its default scene's root nodes as children. Geometry/materials are merged once per nested
+    asset and shared by all instances; nodes, lights and cameras are copied per instance."""
+    import dataclasses
+    host_nodes = [i for i, n in enumerate(scene.nodes) if n.external_asset >= 0]
+    if not host_nodes:
+        return
+    files = raw.get("files") or []
+    eas = raw.get("externalAssets") or []
+    buffers = scene._parent_buffers
+    merged: dict = {}      # nested-scene id -> (mesh_off, gmesh_off, mat_off)
+    loaded: dict = {}      # externalAssets index -> nested GltfScene or None
+
+    def load_nested(ea_index: int):
+        if ea_index in loaded:
+            return loaded[ea_index]
+        fi = eas[ea_index]["file"]
+        entity = _file_entity(raw, buffers, resolver, fi)
+        if entity is None:
+            warnings.warn(f"external asset file {files[fi].get('uri', files[fi].get('bufferView'))!r} "
+                          "could not be read; nothing attached")
+            loaded[ea_index] = None
+            return None
+        data, base, key = entity
+        aliases = {}
+        for a in files[fi].get("aliases") or []:
+            aliases[a["alias"]] = (lambda idx=a["file"]: _file_entity(raw, buffers, resolver, idx))
+        child_resolver = _Resolver(base, aliases)
+        cache_key = key if not aliases else None
+        if cache_key is not None and cache_key in ctx.cache:
+            child = ctx.cache[cache_key]
+        else:
+            child = _load_asset_bytes(data, child_resolver, ctx, key=key, nested=True)
+            if cache_key is not None:
+                ctx.cache[cache_key] = child
+        loaded[ea_index] = child
+        return child
+
+    for host in host_nodes:
+        child = load_nested(scene.nodes[host].external_asset)
+        scene.external_asset_instances += 1
+        if child is None:
+            continue
+        scene.external_asset_instances += child.external_asset_instances
+        if id(child) not in merged:
+            mat_off = len(scene.materials)
+            mesh_off = len(scene.meshes)
+            gmesh_off = len(scene.mesh_primitives)
+            scene.materials.extend(child.materials)
+            for m in child.meshes:
+                scene.meshes.append(dataclasses.replace(m, material_index=m.material_index + mat_off))
+            for ids in child.mesh_primitives:
+                scene.mesh_primitives.append([i + mesh_off for i in ids])
+            merged[id(child)] = (mesh_off, gmesh_off, mat_off)
+        _, gmesh_off, _ = merged[id(child)]
+
+        # Copy the subtrees reachable from the nested default scene roots.
+        remap: dict = {}
+        order: list = []
+        stack = list(reversed(child.root_nodes))
+        while stack:
+            old = stack.pop()
+            if old in remap or not (0 <= old < len(child.nodes)):
+                continue
+            remap[old] = len(scene.nodes) + len(order)
+            order.append(old)
+            stack.extend(reversed(child.nodes[old].children))
+        for old in order:
+            src = child.nodes[old]
+            new = dataclasses.replace(
+                src,
+                transform=src.transform.copy(),
+                world_transform=np.eye(4, dtype=np.float32),
+                mesh_index=(src.mesh_index + gmesh_off) if src.mesh_index >= 0 else -1,
+                children=[remap[c] for c in src.children if c in remap],
+                parent=-1,
+                bounding_volume=(dataclasses.replace(src.bounding_volume)
+                                 if src.bounding_volume is not None else None),
+            )
+            if 0 <= src.light_index < len(child.lights):
+                scene.lights.append(dataclasses.replace(child.lights[src.light_index], visible=True))
+                new.light_index = len(scene.lights) - 1
+            if 0 <= src.camera_index < len(child.cameras):
+                scene.cameras.append(dataclasses.replace(child.cameras[src.camera_index]))
+                new.camera_index = len(scene.cameras) - 1
+            scene.nodes.append(new)
+        for old in order:
+            for c in scene.nodes[remap[old]].children:
+                scene.nodes[c].parent = remap[old]
+        for r in child.root_nodes:
+            if r in remap:
+                scene.nodes[host].children.append(remap[r])
+                scene.nodes[remap[r]].parent = host
 
 
 # ===========================================================================

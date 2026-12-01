@@ -136,7 +136,7 @@ def test_glb3_buffer_can_reference_json_chunk(tmp_path):
 
 def test_glb3_unknown_encoding_main_json_refused(tmp_path):
     data = build_glb3([(JSON_T, 7, b"{}")])
-    with pytest.raises(GltfLoadError, match="unknown chunkEncoding"):
+    with pytest.raises(GltfLoadError, match="unknown chunk encoding"):
         load_gltf(write(tmp_path, "a.glb", data))
 
 
@@ -144,7 +144,7 @@ def test_glb3_unknown_encoding_other_chunk_refused_only_when_used(tmp_path):
     doc = tri_doc()
     doc["buffers"] = [{"byteLength": 36, "chunk": 1}]
     data = build_glb3([jchunk(doc), (BIN_T, 5, b"compressed")])
-    with pytest.raises(GltfLoadError, match="unknown chunkEncoding"):
+    with pytest.raises(GltfLoadError, match="unknown chunk encoding"):
         load_gltf(write(tmp_path, "a.glb", data))
     # unused unknown-encoding chunk is fine
     doc2 = tri_doc()
