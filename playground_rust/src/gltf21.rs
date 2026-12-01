@@ -980,6 +980,32 @@ fn is_gltf_mime(m: &str) -> bool {
 
 /// Validate uniqueIds, files/externalAssets/node.externalAsset, shapes and
 /// bounding volumes. Returns the first violation as an error.
+/// Container-level 2.1 checks: a `files` entry must not take its data from the main
+/// (first) JSON chunk (spec "File References": MUST NOT).
+pub fn validate_container_21(c: &Container) -> Result<(), String> {
+    let (Some(glb), Some(files)) = (c.glb.as_ref(), c.json.get("files").and_then(|f| f.as_array())) else {
+        return Ok(());
+    };
+    let Some(main_idx) = glb.chunks.iter().position(|ch| ch.ty == CHUNK_JSON) else { return Ok(()) };
+    let views = c.json.get("bufferViews").and_then(|b| b.as_array());
+    let buffers = c.json.get("buffers").and_then(|b| b.as_array());
+    for (i, f) in files.iter().enumerate() {
+        let Some(bvi) = f.get("bufferView").and_then(|v| v.as_u64()) else { continue };
+        let Some(bv) = views.and_then(|v| v.get(bvi as usize)) else { continue };
+        let bi = bv.get("buffer").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let Some(buf) = buffers.and_then(|b| b.get(bi)) else { continue };
+        let chunk = match buf.get("chunk").and_then(|v| v.as_u64()) {
+            Some(ci) => Some(ci as usize),
+            None if bi == 0 && buf.get("uri").is_none() => Some(1),
+            None => None,
+        };
+        if chunk == Some(main_idx) {
+            return Err(format!("files[{}]: file data must not come from the main (first) JSON chunk", i));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_21(json: &Value) -> Result<(), String> {
     let arr = |k: &str| json.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
@@ -1365,6 +1391,23 @@ mod tests {
         let bad = v3_glb(&[(CHUNK_JSON, 0, json.to_vec()), (0xABCD, 0, vec![7, 8])]);
         let c = Container::from_bytes(bad).unwrap();
         assert!(resolve_buffers(&c, None, &Aliases::new()).is_err());
+    }
+
+    #[test]
+    fn file_from_main_json_chunk_refused() {
+        let json = br#"{"asset":{"version":"2.1"},"buffers":[{"byteLength":8,"chunk":0}],
+            "bufferViews":[{"buffer":0,"byteLength":8}],
+            "files":[{"bufferView":0,"mimeType":"model/gltf+json"}]}"#;
+        let g = v3_glb(&[(CHUNK_JSON, 0, json.to_vec())]);
+        let c = Container::from_bytes(g).unwrap();
+        let e = validate_container_21(&c).unwrap_err();
+        assert!(e.contains("main (first) JSON chunk"), "{}", e);
+        // A second JSON chunk is fine.
+        let json2 = br#"{"asset":{"version":"2.1"},"buffers":[{"byteLength":2,"chunk":1}],
+            "bufferViews":[{"buffer":0,"byteLength":2}],
+            "files":[{"bufferView":0,"mimeType":"model/gltf+json"}]}"#;
+        let g = v3_glb(&[(CHUNK_JSON, 0, json2.to_vec()), (CHUNK_JSON, 0, b"{}".to_vec())]);
+        assert!(validate_container_21(&Container::from_bytes(g).unwrap()).is_ok());
     }
 
     #[test]

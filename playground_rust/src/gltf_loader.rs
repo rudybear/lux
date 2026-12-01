@@ -715,6 +715,8 @@ fn import_without_validation(
         .map_err(|e| format!("Failed to parse glTF {}: {}", label, e))?;
     crate::gltf21::validate_21(&container.json)
         .map_err(|e| format!("Invalid glTF 2.1 asset {}: {}", label, e))?;
+    crate::gltf21::validate_container_21(&container)
+        .map_err(|e| format!("Invalid glTF 2.1 asset {}: {}", label, e))?;
     let mut buffers = crate::gltf21::resolve_buffers(&container, base, aliases)
         .map_err(|e| format!("Failed to load glTF buffers {}: {}", label, e))?;
     let promoted = crate::gltf21::promote_extended_accessors(&mut container.json, &mut buffers);
