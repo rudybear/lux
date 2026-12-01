@@ -6,92 +6,16 @@
  */
 
 import { mat4, quat } from 'gl-matrix';
+import {
+  parseGLBContainer, resolveBuffers, bufferViewBytes, readAccessorFloat, readIndices,
+  computeEffectiveVisibility, materialEmissiveStrength, textureSource, pickUVAttribute,
+  TYPE_COUNTS, type GltfCtx,
+} from './glb';
 import type { Scene, Mesh, Material, Light, SceneNode, DrawRange, SplatData } from './scene';
 
 // --------------------------------------------------------------------------
 // GLB binary container parsing
 // --------------------------------------------------------------------------
-
-interface GLBData {
-  json: Record<string, unknown>;
-  bin: ArrayBuffer;
-}
-
-function parseGLB(buffer: ArrayBuffer): GLBData {
-  const view = new DataView(buffer);
-  const magic = view.getUint32(0, true);
-  if (magic !== 0x46546C67) throw new Error('Not a GLB file');
-
-  const version = view.getUint32(4, true);
-  if (version !== 2) throw new Error(`Unsupported glTF version: ${version}`);
-
-  // Chunk 0: JSON
-  const jsonLen = view.getUint32(12, true);
-  const jsonType = view.getUint32(16, true);
-  if (jsonType !== 0x4E4F534A) throw new Error('Expected JSON chunk');
-  const jsonBytes = new Uint8Array(buffer, 20, jsonLen);
-  const json = JSON.parse(new TextDecoder().decode(jsonBytes));
-
-  // Chunk 1: BIN (optional)
-  let bin = new ArrayBuffer(0);
-  const chunk1Offset = 20 + jsonLen;
-  if (chunk1Offset < buffer.byteLength - 8) {
-    const binLen = view.getUint32(chunk1Offset, true);
-    const binType = view.getUint32(chunk1Offset + 4, true);
-    if (binType === 0x004E4942) {
-      bin = buffer.slice(chunk1Offset + 8, chunk1Offset + 8 + binLen);
-    }
-  }
-
-  return { json, bin };
-}
-
-// --------------------------------------------------------------------------
-// Accessor helpers
-// --------------------------------------------------------------------------
-
-interface Accessor {
-  bufferView: number;
-  byteOffset: number;
-  componentType: number;
-  count: number;
-  type: string;
-  min?: number[];
-  max?: number[];
-}
-
-interface BufferView {
-  buffer: number;
-  byteOffset: number;
-  byteLength: number;
-  byteStride?: number;
-}
-
-const COMPONENT_SIZES: Record<number, number> = {
-  5120: 1, // BYTE
-  5121: 1, // UNSIGNED_BYTE
-  5122: 2, // SHORT
-  5123: 2, // UNSIGNED_SHORT
-  5125: 4, // UNSIGNED_INT
-  5126: 4, // FLOAT
-};
-
-const TYPE_COUNTS: Record<string, number> = {
-  SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16,
-};
-
-function getAccessorData(
-  accessor: Accessor,
-  bufferViews: BufferView[],
-  bin: ArrayBuffer,
-): ArrayBuffer {
-  const bv = bufferViews[accessor.bufferView];
-  const compSize = COMPONENT_SIZES[accessor.componentType] ?? 4;
-  const count = TYPE_COUNTS[accessor.type] ?? 1;
-  const byteOffset = (bv.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
-  const byteLength = accessor.count * count * compSize;
-  return bin.slice(byteOffset, byteOffset + byteLength);
-}
 
 // --------------------------------------------------------------------------
 // Texture loading
@@ -100,18 +24,19 @@ function getAccessorData(
 async function loadTexture(
   device: GPUDevice,
   imageIndex: number,
-  gltf: Record<string, unknown>,
-  bufferViews: BufferView[],
-  bin: ArrayBuffer,
+  ctx: GltfCtx,
 ): Promise<GPUTexture> {
-  const images = gltf.images as Array<{ bufferView?: number; mimeType?: string; uri?: string }>;
+  const images = (ctx.json.images ?? []) as Array<{ bufferView?: number; mimeType?: string; uri?: string }>;
   const img = images[imageIndex];
 
+  // Any image format the browser can decode via createImageBitmap works (PNG/JPEG/WebP);
+  // no extension gating (EXT_texture_webp is not required for WebP).
   let blob: Blob;
   if (img.bufferView !== undefined) {
-    const bv = bufferViews[img.bufferView];
-    const data = bin.slice(bv.byteOffset ?? 0, (bv.byteOffset ?? 0) + bv.byteLength);
+    const data = bufferViewBytes(ctx, img.bufferView).slice();
     blob = new Blob([data], { type: img.mimeType ?? 'image/png' });
+  } else if (img.uri?.startsWith('data:')) {
+    blob = await (await fetch(img.uri)).blob();
   } else {
     throw new Error('External URI textures not yet supported');
   }
@@ -182,14 +107,15 @@ async function parseGLBScene(
   device: GPUDevice,
   buffer: ArrayBuffer,
 ): Promise<Scene> {
-  const { json: gltf, bin } = parseGLB(buffer);
-
-  const accessors = (gltf.accessors ?? []) as Accessor[];
-  const bufferViews = (gltf.bufferViews ?? []) as BufferView[];
+  const container = parseGLBContainer(buffer);
+  const gltf = container.json;
+  const ctx: GltfCtx = { json: gltf, buffers: resolveBuffers(container) };
+  const accessors = (gltf.accessors ?? []) as Array<{ count: number; type: string }>;
+  const nodeVisible = computeEffectiveVisibility(gltf);
   const gltfMeshes = (gltf.meshes ?? []) as Array<{ primitives: Array<Record<string, unknown>> }>;
   const gltfMaterials = (gltf.materials ?? []) as Array<Record<string, unknown>>;
   const gltfNodes = (gltf.nodes ?? []) as Array<Record<string, unknown>>;
-  const gltfTextures = (gltf.textures ?? []) as Array<{ source?: number }>;
+  const gltfTextures = (gltf.textures ?? []) as Array<Record<string, any>>;
 
   // Default sampler
   const defaultSampler = device.createSampler({
@@ -205,8 +131,9 @@ async function parseGLBScene(
   async function getTexture(index: number): Promise<GPUTexture> {
     if (textureCache.has(index)) return textureCache.get(index)!;
     const texDef = gltfTextures[index];
-    if (texDef?.source !== undefined) {
-      const tex = await loadTexture(device, texDef.source, gltf, bufferViews, bin);
+    const src = textureSource(texDef);
+    if (src !== undefined) {
+      const tex = await loadTexture(device, src, ctx);
       textureCache.set(index, tex);
       return tex;
     }
@@ -276,8 +203,8 @@ async function parseGLBScene(
     const ior = iorExt ? (iorExt.ior as number) ?? 1.5 : 1.5;
 
     // KHR_materials_emissive_strength
-    const emStrExt = exts.KHR_materials_emissive_strength;
-    const emissiveStrength = emStrExt ? (emStrExt.emissiveStrength as number) ?? 1.0 : 1.0;
+    // (also core `emissiveStrength` when asset.minVersion >= 2.1)
+    const emissiveStrength = materialEmissiveStrength(gltf, mat);
 
     // KHR_materials_unlit
     const isUnlit = exts.KHR_materials_unlit !== undefined;
@@ -324,7 +251,7 @@ async function parseGLBScene(
 
       // Interleave: position(3) + normal(3) + uv(2) + tangent(4) = 12 floats = 48 bytes
       const posAccess = accessors[attrs.POSITION];
-      const posData = new Float32Array(getAccessorData(posAccess, bufferViews, bin));
+      const posData = readAccessorFloat(ctx, attrs.POSITION);
       const vertCount = posAccess.count;
 
       // Update scene bounds from position data
@@ -342,17 +269,22 @@ async function parseGLBScene(
 
       let norData: Float32Array | null = null;
       if (attrs.NORMAL !== undefined) {
-        norData = new Float32Array(getAccessorData(accessors[attrs.NORMAL], bufferViews, bin));
+        norData = readAccessorFloat(ctx, attrs.NORMAL);
       }
 
+      // Single UV slot in the vertex layout: prefer the base-color texCoord set, else
+      // TEXCOORD_0, else lowest present set (glTF 2.1 allows gaps, e.g. TEXCOORD_1 only).
+      const primMat = primMatIdx >= 0 ? gltfMaterials[primMatIdx] : undefined;
+      const prefSet = ((primMat?.pbrMetallicRoughness as any)?.baseColorTexture?.texCoord as number | undefined) ?? 0;
+      const uvName = pickUVAttribute(attrs, prefSet);
       let uvData: Float32Array | null = null;
-      if (attrs.TEXCOORD_0 !== undefined) {
-        uvData = new Float32Array(getAccessorData(accessors[attrs.TEXCOORD_0], bufferViews, bin));
+      if (uvName !== undefined) {
+        uvData = readAccessorFloat(ctx, attrs[uvName]);
       }
 
       let tanData: Float32Array | null = null;
       if (attrs.TANGENT !== undefined) {
-        tanData = new Float32Array(getAccessorData(accessors[attrs.TANGENT], bufferViews, bin));
+        tanData = readAccessorFloat(ctx, attrs.TANGENT);
       }
 
       // Interleave
@@ -383,23 +315,7 @@ async function parseGLBScene(
       let indexBuffer: GPUBuffer | null = null;
       let indexCount = 0;
       if (prim.indices !== undefined) {
-        const idxAccess = accessors[prim.indices as number];
-        const idxData = getAccessorData(idxAccess, bufferViews, bin);
-
-        // Convert to uint32
-        let uint32Data: Uint32Array;
-        if (idxAccess.componentType === 5123) {
-          // UNSIGNED_SHORT → UNSIGNED_INT
-          const u16 = new Uint16Array(idxData);
-          uint32Data = new Uint32Array(u16.length);
-          for (let i = 0; i < u16.length; i++) uint32Data[i] = u16[i];
-        } else if (idxAccess.componentType === 5125) {
-          uint32Data = new Uint32Array(idxData);
-        } else {
-          const u8 = new Uint8Array(idxData);
-          uint32Data = new Uint32Array(u8.length);
-          for (let i = 0; i < u8.length; i++) uint32Data[i] = u8[i];
-        }
+        const uint32Data = readIndices(ctx, prim.indices as number);
 
         indexCount = uint32Data.length;
         indexBuffer = device.createBuffer({
@@ -502,6 +418,8 @@ async function parseGLBScene(
     parentWorldTransform: Float32Array,
   ): void {
     const gn = gltfNodes[nodeIdx];
+    // Effective visibility (own && ancestors): hidden subtrees produce no draws.
+    if (!nodeVisible[nodeIdx]) return;
     const localTransform = nodeTransform(gn);
     const worldTransform = mat4.create() as Float32Array;
     mat4.multiply(worldTransform, parentWorldTransform, localTransform);
@@ -554,7 +472,17 @@ async function parseGLBScene(
   // --------------------------------------------------------------------------
   let splatData: SplatData | undefined;
 
-  for (const gm of gltfMeshes) {
+  // A splat mesh is skipped when every node referencing it is hidden.
+  const meshRefs = new Map<number, boolean>(); // mesh index -> any visible referencing node
+  gltfNodes.forEach((gn, ni) => {
+    if (gn.mesh === undefined) return;
+    const mi = gn.mesh as number;
+    meshRefs.set(mi, (meshRefs.get(mi) ?? false) || nodeVisible[ni]);
+  });
+
+  for (let gmIdx = 0; gmIdx < gltfMeshes.length; gmIdx++) {
+    const gm = gltfMeshes[gmIdx];
+    if (meshRefs.has(gmIdx) && !meshRefs.get(gmIdx)) continue;
     for (const prim of gm.primitives) {
       const primExts = (prim.extensions ?? {}) as Record<string, Record<string, unknown>>;
       const khrSplat = primExts.KHR_gaussian_splatting;
@@ -565,7 +493,7 @@ async function parseGLBScene(
 
       // Positions (standard glTF POSITION attribute)
       const posAccess = accessors[attrs.POSITION];
-      const positions = new Float32Array(getAccessorData(posAccess, bufferViews, bin));
+      const positions = readAccessorFloat(ctx, attrs.POSITION);
       const numSplats = posAccess.count;
 
       // Update bounds from splat positions
@@ -586,11 +514,11 @@ async function parseGLBScene(
         // Try KHR-prefixed attribute in the extension's attributes dict
         const khrAttrs = (khrSplat!.attributes ?? {}) as Record<string, number>;
         if (khrAttrs[khrName] !== undefined) {
-          return new Float32Array(getAccessorData(accessors[khrAttrs[khrName]], bufferViews, bin));
+          return readAccessorFloat(ctx, khrAttrs[khrName]);
         }
         // Try legacy attribute names directly in primitive attributes
         if (attrs[legacyName] !== undefined) {
-          return new Float32Array(getAccessorData(accessors[attrs[legacyName]], bufferViews, bin));
+          return readAccessorFloat(ctx, attrs[legacyName]);
         }
         return null;
       }
@@ -655,7 +583,7 @@ async function parseGLBScene(
       const dc0AccIdx = attrs.COLOR_0 ?? attrs._SH_0 ?? khrAttrs.SH_DEGREE_0_COEF_0;
       if (dc0AccIdx !== undefined) {
         const colorAccess = accessors[dc0AccIdx];
-        const rawColor = new Float32Array(getAccessorData(colorAccess, bufferViews, bin));
+        const rawColor = readAccessorFloat(ctx, dc0AccIdx);
         const components = TYPE_COUNTS[colorAccess.type] ?? 3;
         const dc = new Float32Array(numSplats * 3);
         for (let i = 0; i < numSplats; i++) {
@@ -677,9 +605,7 @@ async function parseGLBScene(
           const attrName = `SH_DEGREE_${degree}_COEF_${m}`;
           if (khrAttrs[attrName] !== undefined) {
             foundAny = true;
-            const coeffData = new Float32Array(
-              getAccessorData(accessors[khrAttrs[attrName]], bufferViews, bin),
-            );
+            const coeffData = readAccessorFloat(ctx, khrAttrs[attrName]);
             for (let i = 0; i < numSplats; i++) {
               const baseIdx = (i * numCoeffs + m) * 3;
               degreeData[baseIdx + 0] = coeffData[i * 3 + 0];
@@ -698,9 +624,7 @@ async function parseGLBScene(
             const legacyName = `_SH_${startIdx + m}`;
             if (attrs[legacyName] !== undefined) {
               foundAny = true;
-              const coeffData = new Float32Array(
-                getAccessorData(accessors[attrs[legacyName]], bufferViews, bin),
-              );
+              const coeffData = readAccessorFloat(ctx, attrs[legacyName]);
               for (let i = 0; i < numSplats; i++) {
                 const baseIdx = (i * numCoeffs + m) * 3;
                 degreeData[baseIdx + 0] = coeffData[i * 3 + 0];
