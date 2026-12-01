@@ -5,6 +5,12 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <fstream>
+#include <sstream>
+#include <map>
+#include <filesystem>
+#include <string>
+#include <algorithm>
 #ifdef LUX_HAVE_WEBP
 #include <webp/encode.h>
 #endif
@@ -66,6 +72,365 @@ static std::string tri(const std::string& minV, const std::string& bufferExtra, 
     std::string asset = R"("asset":{"version":"2.0")" + (minV.empty() ? "" : R"(,"minVersion":")" + minV + "\"") + "},";
     return "{" + asset + kTriBody + R"("buffers":[{"byteLength":42)" + bufferExtra + "}]," + nodes +
            R"("scenes":[{"nodes":[0]}],"scene":0)" + extra + "}";
+}
+
+// ===========================================================================
+// Shared fixture conformance (tests/fixtures/gltf-2.1/manifest.json)
+// ===========================================================================
+#ifdef LUX_GLTF21_FIXTURE_DIR
+namespace tj {
+struct V {
+    enum T { Null, Bool, Num, Str, Arr, Obj } t = Null;
+    bool b = false; double n = 0; std::string s;
+    std::vector<V> a; std::vector<std::pair<std::string, V>> o;
+    const V* get(const std::string& k) const { for (auto& kv : o) if (kv.first == k) return &kv.second; return nullptr; }
+    double num(double d = 0) const { return t == Num ? n : d; }
+    size_t size() const { return a.size(); }
+    const V& operator[](size_t i) const { return a[i]; }
+};
+struct P {
+    const std::string& s; size_t i = 0;
+    void ws() { while (i < s.size() && std::isspace((unsigned char)s[i])) ++i; }
+    std::string str() {
+        std::string r; ++i;
+        while (s[i] != '"') {
+            if (s[i] == '\\') {
+                ++i;
+                if (s[i] == 'u') { unsigned cp = std::stoul(s.substr(i + 1, 4), nullptr, 16); i += 4;
+                    if (cp < 0x80) r += char(cp);
+                    else if (cp < 0x800) { r += char(0xC0 | (cp >> 6)); r += char(0x80 | (cp & 63)); }
+                    else { r += char(0xE0 | (cp >> 12)); r += char(0x80 | ((cp >> 6) & 63)); r += char(0x80 | (cp & 63)); } }
+                else r += (s[i] == 'n' ? '\n' : s[i]);
+                ++i;
+            } else r += s[i++];
+        }
+        ++i; return r;
+    }
+    V val() {
+        ws(); V v;
+        if (s[i] == '{') { v.t = V::Obj; ++i; ws(); if (s[i] == '}') { ++i; return v; }
+            for (;;) { ws(); std::string k = str(); ws(); ++i; v.o.emplace_back(k, val()); ws(); if (s[i++] == '}') break; } }
+        else if (s[i] == '[') { v.t = V::Arr; ++i; ws(); if (s[i] == ']') { ++i; return v; }
+            for (;;) { v.a.push_back(val()); ws(); if (s[i++] == ']') break; } }
+        else if (s[i] == '"') { v.t = V::Str; v.s = str(); }
+        else if (s.compare(i, 4, "true") == 0) { v.t = V::Bool; v.b = true; i += 4; }
+        else if (s.compare(i, 5, "false") == 0) { v.t = V::Bool; i += 5; }
+        else if (s.compare(i, 4, "null") == 0) { i += 4; }
+        else { size_t e; v.t = V::Num; v.n = std::stod(s.substr(i), &e); i += e; }
+        return v;
+    }
+};
+inline V parse(const std::string& text) { P p{text}; return p.val(); }
+}
+
+static std::string slurp(const std::string& p) {
+    std::ifstream f(p, std::ios::binary); std::stringstream ss; ss << f.rdbuf(); return ss.str();
+}
+
+static bool sceneGraphMatches(const GltfScene& sc, int node, const tj::V& exp) {
+    if (node < 0 || node >= (int)sc.nodes.size()) return false;
+    const auto& n = sc.nodes[node];
+    if (auto* nm = exp.get("name"); nm && nm->s != n.name) { std::printf("  graph: name '%s' != '%s'\n", n.name.c_str(), nm->s.c_str()); return false; }
+    if (auto* m = exp.get("mesh")) {
+        if (n.meshIndex < 0 || n.meshIndex >= (int)sc.meshPrimitiveRanges.size()) return false;
+        auto [st, cnt] = sc.meshPrimitiveRanges[n.meshIndex];
+        if (cnt == 0 || (double)sc.meshes[st].vertices.size() != m->get("vertexCount")->num()) return false;
+    }
+    const tj::V* kids = exp.get("children");
+    size_t want = kids ? kids->size() : 0;
+    if (n.children.size() != want) { std::printf("  graph: '%s' has %zu children, want %zu\n", n.name.c_str(), n.children.size(), want); return false; }
+    for (size_t i = 0; i < want; i++) if (!sceneGraphMatches(sc, n.children[i], (*kids)[i])) return false;
+    return true;
+}
+
+static void runFixtureConformance() {
+    const std::string dir = LUX_GLTF21_FIXTURE_DIR;
+    auto manifest = tj::parse(slurp(dir + "/manifest.json"));
+    const tj::V* files = manifest.get("files");
+    CHECK(files && files->size() > 20);
+    int validN = 0, invalidN = 0;
+    for (const auto& entry : files->a) {
+        const std::string file = entry.get("file")->s;
+        const bool valid = entry.get("valid")->b;
+        const tj::V* exp = entry.get("expect");
+        // Support files that are not standalone assets (raw .bin, or valid only via a parent's alias).
+        if (file.size() > 4 && file.compare(file.size() - 4, 4, ".bin") == 0) continue;
+        if (exp && exp->get("note")) continue;
+        const std::string path = dir + "/" + file;
+        std::printf("fixture %s (%s)\n", file.c_str(), valid ? "valid" : "invalid");
+        GltfScene sc;
+        bool threw = false; std::string what;
+        try { sc = loadGltf(path); } catch (const std::exception& e) { threw = true; what = e.what(); }
+        if (!valid) {
+            ++invalidN;
+            CHECK(threw);
+            const tj::V* sub = exp ? exp->get("errorSubstring") : nullptr;
+            if (sub) {
+                bool found = what.find(sub->s) != std::string::npos;
+                if (!found) std::printf("  error '%s' lacks '%s'\n", what.c_str(), sub->s.c_str());
+                CHECK(found);
+            }
+            continue;
+        }
+        ++validN;
+        if (threw) std::printf("  unexpected error: %s\n", what.c_str());
+        CHECK(!threw);
+        if (threw || !exp) continue;
+
+        // container-level (GLBv3) expectations
+        if (auto* gv = exp->get("glbVersion")) {
+            std::string raw = slurp(path);
+            CHECK(gltf21GlbVersion((const uint8_t*)raw.data(), raw.size()) == (int)gv->num());
+            if ((int)gv->num() == 3) {
+                Gltf21Glb g;
+                CHECK(gltf21ParseGlbV3(std::vector<uint8_t>(raw.begin(), raw.end()), g));
+                if (auto* cc = exp->get("chunkCount")) CHECK(g.chunks.size() == (size_t)cc->num());
+                if (auto* mj = exp->get("mainJsonChunkIndex")) CHECK(g.mainJson == (int)mj->num());
+                if (auto* cs = exp->get("chunks")) {
+                    CHECK(cs->size() == g.chunks.size());
+                    for (size_t i = 0; i < cs->size() && i < g.chunks.size(); i++) {
+                        const auto& c = (*cs)[i]; const auto& gc = g.chunks[i];
+                        const std::string t = c.get("type")->s;
+                        if (t == "JSON") CHECK(gc.type == kGlbChunkJson);
+                        else if (t == "BIN") CHECK(gc.type == kGlbChunkBin);
+                        if (auto* en = c.get("encoding")) CHECK(gc.encoding == (uint32_t)en->num());
+                        if (auto* ln = c.get("length")) CHECK(gc.length == (size_t)ln->num());
+                    }
+                }
+            }
+        }
+        if (auto* ms = exp->get("meshes")) {
+            // fixtures with one mesh per entry: top-level primitives in order
+            for (size_t i = 0; i < ms->size(); i++) {
+                const auto& me = (*ms)[i];
+                if (i >= sc.meshPrimitiveRanges.size() || sc.meshPrimitiveRanges[i].second == 0) { CHECK(false); continue; }
+                const GltfMesh& m = sc.meshes[sc.meshPrimitiveRanges[i].first];
+                if (auto* vc = me.get("vertexCount")) CHECK(m.vertices.size() == (size_t)vc->num());
+                if (auto* ic = me.get("indexCount")) CHECK(m.indices.size() == (size_t)ic->num());
+                if (auto* dec = me.get("decoded")) {
+                    float tol = (float)me.get("tolerance")->num(1e-4);
+                    auto cmp = [&](const char* key, auto get) {
+                        if (auto* arr = dec->get(key))
+                            for (size_t v = 0; v < arr->size() && v < m.vertices.size(); v++)
+                                for (size_t c = 0; c < (*arr)[v].size(); c++)
+                                    CHECK(near(get(m.vertices[v], c), (float)(*arr)[v][c].num(), tol));
+                    };
+                    cmp("POSITION", [](const GltfVertex& x, size_t c) { return x.position[c]; });
+                    cmp("NORMAL", [](const GltfVertex& x, size_t c) { return x.normal[c]; });
+                    cmp("TEXCOORD_0", [](const GltfVertex& x, size_t c) { return x.uv[c]; });
+                }
+            }
+        }
+        if (auto* nv = exp->get("nodeVisibility"))
+            for (auto& kv : nv->o) CHECK(isNodeEffectivelyVisible(sc, std::stoi(kv.first)) == kv.second.b);
+        if (exp->get("animationIgnored")) CHECK(sc.visibilityTracks.empty());
+        if (auto* an = exp->get("animation")) {
+            CHECK(sc.visibilityTracks.size() == 1);
+            if (!sc.visibilityTracks.empty()) {
+                const auto& tr = sc.visibilityTracks[0]; const tj::V* sm = an->get("samples");
+                CHECK(tr.times.size() == sm->size());
+                for (size_t i = 0; i < sm->size() && i < tr.times.size(); i++) {
+                    CHECK(near(tr.times[i], (float)(*sm)[i].get("time")->num()));
+                    CHECK((tr.values[i] != 0) == (*sm)[i].get("visible")->b);
+                }
+            }
+        }
+        if (auto* mt = exp->get("materials"))
+            for (auto& kv : mt->o) {
+                size_t mi = std::stoul(kv.first);
+                CHECK(mi < sc.materials.size());
+                if (mi >= sc.materials.size()) continue;
+                const auto& m = sc.materials[mi];
+                if (auto* es = kv.second.get("emissiveStrength")) CHECK(near(m.emissiveStrength, (float)es->num()));
+                if (auto* ee = kv.second.get("effectiveEmissive"))
+                    for (size_t c = 0; c < 3; c++) CHECK(near(m.emissive[c] * m.emissiveStrength, (float)(*ee)[c].num()));
+            }
+        if (auto* st = exp->get("shapeTypes")) {
+            CHECK(sc.shapes.size() == st->size());
+            for (size_t i = 0; i < st->size() && i < sc.shapes.size(); i++) CHECK(sc.shapes[i].type == (*st)[i].s);
+            // spec defaults / values from the fixture
+            if (sc.shapes.size() >= 5) {
+                CHECK(near(sc.shapes[0].boxSize.z, 3.0f));
+                CHECK(near(sc.shapes[1].radius, 0.5f));
+                CHECK(near(sc.shapes[2].radiusTop, 0.25f) && near(sc.shapes[2].height, 1.0f));
+                CHECK(near(sc.shapes[3].height, 2.0f));
+                CHECK(near(sc.shapes[4].sizeX, 4.0f));
+            }
+        }
+        if (auto* bv = exp->get("boundingVolumes"))
+            for (auto& kv : bv->o) {
+                size_t ni = std::stoul(kv.first);
+                CHECK(ni < sc.nodes.size() && sc.nodes[ni].hasBoundingVolume);
+                if (ni >= sc.nodes.size() || !sc.nodes[ni].hasBoundingVolume) continue;
+                int si = sc.nodes[ni].boundingVolume.shape;
+                CHECK(si == (int)kv.second.get("shape")->num());
+                CHECK(si >= 0 && si < (int)sc.shapes.size() && sc.shapes[si].type == kv.second.get("type")->s);
+            }
+        if (auto* u = exp->get("uniqueIds"))
+            for (auto& kv : u->o) {
+                const GltfUniqueId* id = findUniqueId(sc, kv.first);
+                CHECK(id && id->pointer == kv.second.s);
+            }
+        if (auto* g = exp->get("sceneGraph")) {
+            CHECK(sc.rootNodes.size() == 1);
+            if (!sc.rootNodes.empty()) CHECK(sceneGraphMatches(sc, sc.rootNodes[0], *g));
+        }
+        if (auto* ei = exp->get("externalAssetInstances")) CHECK(sc.externalAssetInstances == (int)ei->num());
+        if (auto* im = exp->get("images")) {
+#ifdef LUX_HAVE_WEBP
+            const auto& img = (*im)[0];
+            const auto& tex = sc.materials[0].base_color_tex;
+            CHECK(tex.width == (int)img.get("width")->num() && tex.height == (int)img.get("height")->num());
+            const tj::V* tx = img.get("texels");
+            for (size_t i = 0; tex.valid() && i < tx->size(); i++)
+                for (size_t c = 0; c < 4; c++) CHECK(tex.pixels[i * 4 + c] == (uint8_t)(*tx)[i][c].num());
+#else
+            std::printf("  (webp texels not decoded: built without libwebp)\n");
+#endif
+        }
+    }
+    std::printf("fixtures: %d valid, %d invalid\n", validN, invalidN);
+}
+#endif
+
+// ===========================================================================
+// Phase 2: component types, external assets, bounding volumes (synthetic)
+// ===========================================================================
+static std::string b64(const std::vector<uint8_t>& d) {
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    for (size_t i = 0; i < d.size(); i += 3) {
+        uint32_t v = d[i] << 16 | (i + 1 < d.size() ? d[i + 1] << 8 : 0) | (i + 2 < d.size() ? d[i + 2] : 0);
+        o += T[v >> 18 & 63]; o += T[v >> 12 & 63];
+        o += i + 1 < d.size() ? T[v >> 6 & 63] : '='; o += i + 2 < d.size() ? T[v & 63] : '=';
+    }
+    return o;
+}
+static std::string dataUri(const std::string& mime, const std::vector<uint8_t>& d) { return "data:" + mime + ";base64," + b64(d); }
+static std::string dataUri(const std::string& mime, const std::string& s) { return dataUri(mime, bytes(s)); }
+
+static GltfScene loadStr(const std::string& json, const std::string& base = "") {
+    return loadGltfFromMemory(reinterpret_cast<const uint8_t*>(json.data()), json.size(), base);
+}
+
+// One triangle whose POSITION accessor uses the given raw componentType + payload (3 x VEC3).
+static std::string posDoc(int comp, const std::vector<uint8_t>& payload) {
+    return R"({"asset":{"version":"2.1","minVersion":"2.1"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+           R"("meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],)"
+           R"("accessors":[{"bufferView":0,"componentType":)" + std::to_string(comp) + R"(,"count":3,"type":"VEC3"}],)"
+           R"("bufferViews":[{"buffer":0,"byteLength":)" + std::to_string(payload.size()) + R"(}],)"
+           R"("buffers":[{"byteLength":)" + std::to_string(payload.size()) + R"(,"uri":")" + dataUri("application/octet-stream", payload) + R"("}]})";
+}
+
+static void runPhase2() {
+    // ---- new accessor component types ----
+    {
+        std::vector<uint8_t> h;                       // float16: 1, -2, 0.5, 0, 0.25, 65504, 3, 0, -0.125
+        for (uint16_t v : {0x3C00, 0xC000, 0x3800, 0x0000, 0x3400, 0x7BFF, 0x4200, 0x0000, 0xB000}) app(h, v);
+        auto s = loadStr(posDoc(5131, h));
+        CHECK(s.meshes.size() == 1 && s.meshes[0].vertices.size() == 3);
+        if (s.meshes.size() == 1) {
+            auto& v = s.meshes[0].vertices;
+            CHECK(near(v[0].position.x, 1.0f) && near(v[0].position.y, -2.0f) && near(v[0].position.z, 0.5f));
+            CHECK(near(v[1].position.y, 0.25f) && near(v[1].position.z, 65504.0f, 1.0f));
+            CHECK(near(v[2].position.x, 3.0f) && near(v[2].position.z, -0.125f));
+        }
+        std::vector<uint8_t> d;
+        for (double x : {1.5, -2.25, 1e10, 0.0, 4.0, 5.0, 6.0, 7.0, 8.0}) app(d, x);
+        s = loadStr(posDoc(5130, d));
+        CHECK(s.meshes.size() == 1 && near(s.meshes[0].vertices[0].position.y, -2.25f) && near(s.meshes[0].vertices[0].position.z, 1e10f, 1e4f));
+        std::vector<uint8_t> i32;
+        for (int32_t x : {1, -2, 300000, 0, 0, 0, 7, 8, 9}) app(i32, x);
+        s = loadStr(posDoc(5124, i32));
+        CHECK(s.meshes.size() == 1 && near(s.meshes[0].vertices[0].position.y, -2.0f) && near(s.meshes[0].vertices[0].position.z, 300000.0f, 1.0f));
+        std::vector<uint8_t> i64, u64;
+        for (int64_t x : {1, -2, 3, 0, 0, 0, 0, 0, 0}) app(i64, x);
+        for (uint64_t x : {1, 2, 3, 4, 5, 6, 7, 8, 9}) app(u64, x);
+        s = loadStr(posDoc(5134, i64));
+        CHECK(s.meshes.size() == 1 && near(s.meshes[0].vertices[0].position.y, -2.0f));
+        s = loadStr(posDoc(5135, u64));
+        CHECK(s.meshes.size() == 1 && near(s.meshes[0].vertices[2].position.z, 9.0f));
+    }
+
+    // ---- external assets: instancing, composition, visibility, lights, sharing ----
+    {
+        // Child: root node with a mesh child at +x and a point light; translation on root.
+        std::vector<uint8_t> tb = triBin();
+        const std::string tri3 = dataUri("application/octet-stream", tb);
+        auto childDoc = [&](bool withScene) {
+            return std::string(R"({"asset":{"version":"2.1","minVersion":"2.1"},)") + (withScene ? R"("scene":0,"scenes":[{"nodes":[0]}],)" : "") +
+                R"("extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","name":"cl"}]}},)"
+                R"("nodes":[{"name":"CRoot","translation":[0,5,0],"children":[1,2]},{"name":"CMesh","mesh":0,"translation":[1,0,0]},)"
+                R"({"name":"CLight","extensions":{"KHR_lights_punctual":{"light":0}}}],)" +
+                kTriBody + R"("buffers":[{"byteLength":42,"uri":")" + tri3 + R"("}]})";
+        };
+        auto parentDoc = [&](bool childScene, const std::string& extraNodes = "") {
+            std::string file = dataUri("model/gltf+json", childDoc(childScene));
+            return R"({"asset":{"version":"2.1","minVersion":"2.1"},"scene":0,"scenes":[{"nodes":[0]}],)"
+                   R"("files":[{"uri":")" + file + R"(","mimeType":"model/gltf+json"}],"externalAssets":[{"file":0}],)"
+                   R"("nodes":[{"name":"P","children":[1,2,3]},{"name":"I1","externalAsset":0,"translation":[10,0,0]},)"
+                   R"({"name":"I2","externalAsset":0,"translation":[0,0,20],"visible":)" + std::string(extraNodes.empty() ? "true" : extraNodes) + R"(},)"
+                   R"({"name":"I3","externalAsset":0,"translation":[0,-3,0]}]})";
+        };
+        auto s = loadStr(parentDoc(true));
+        CHECK(s.externalAssetInstances == 3);
+        CHECK(s.externalAssetsLoaded == 1);          // one file, loaded once
+        CHECK(s.meshes.size() == 1);                 // geometry shared across the 3 instances
+        CHECK(s.lights.size() == 3);                 // per-instance light copies
+        CHECK(s.nodes.size() == 4 + 3 * 3);          // 3 distinct node copies per instance
+        auto draws = flattenScene(s);
+        CHECK(draws.size() == 3);
+        std::vector<glm::vec3> pos;
+        for (auto& d : draws) pos.push_back(glm::vec3(d.worldTransform[3]));
+        auto has = [&](glm::vec3 p) { for (auto& q : pos) if (glm::length(q - p) < 1e-4f) return true; return false; };
+        CHECK(has({11, 5, 0}) && has({1, 5, 20}) && has({1, 2, 0}));   // instance TRS composes with nested root TRS
+        CHECK(s.lights[0].position != s.lights[1].position);
+        // Hidden instance: its mesh and its light copy are suppressed; the others stay.
+        auto h = loadStr(parentDoc(true, "false"));
+        CHECK(flattenScene(h).size() == 2);
+        int vis = 0; for (auto& l : h.lights) vis += l.visible; CHECK(vis == 2);
+        // Asset without a default scene: valid, attaches nothing.
+        auto e = loadStr(parentDoc(false));
+        CHECK(e.nodes.size() == 4 && flattenScene(e).empty() && e.lights.empty());
+    }
+
+    // ---- external assets: cycles / depth ----
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "lux_gltf21_cycle";
+        fs::create_directories(dir);
+        auto mk = [&](const char* name, const char* other) {
+            std::ofstream f(dir / name);
+            f << R"({"asset":{"version":"2.1","minVersion":"2.1"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"externalAsset":0}],)"
+                 R"("files":[{"uri":")" << other << R"(","mimeType":"model/gltf+json"}],"externalAssets":[{"file":0}]})";
+        };
+        mk("a.gltf", "b.gltf"); mk("b.gltf", "a.gltf"); mk("self.gltf", "self.gltf");
+        auto cyc = [&](const char* n) {
+            try { loadGltf((dir / n).string()); } catch (const std::exception& e) { return std::string(e.what()).find("cycle") != std::string::npos; }
+            return false;
+        };
+        CHECK(cyc("a.gltf"));
+        CHECK(cyc("self.gltf"));
+        std::error_code ec; fs::remove_all(dir, ec);
+    }
+
+    // ---- bounding volumes ----
+    {
+        auto s = loadGltf(std::string(LUX_GLTF21_FIXTURE_DIR) + "/shapes-bounding-volumes.gltf");
+        flattenScene(s);
+        glm::vec3 mn, mx;
+        CHECK(gltfBoundingVolumeWorldAABB(s, 0, mn, mx));
+        CHECK(near(mn.x, -0.5f) && near(mn.y, -0.5f) && near(mn.z, -1.5f));      // box 1x2x3 at (0,0.5,0)
+        CHECK(near(mx.x, 0.5f) && near(mx.y, 1.5f) && near(mx.z, 1.5f));
+        CHECK(gltfBoundingVolumeWireframe(s, 0).size() == 24);
+        glm::vec3 smn, smx;
+        CHECK(gltfBoundingVolumeWorldAABB(s, 1, smn, smx));
+        // sphere r=0.5, bv scale (1,2,1) rot 45deg about Z, node scale 2 rot 90deg about Y at x=3: conservative & contains the center
+        glm::vec3 c = glm::vec3((s.nodes[1].worldTransform * s.nodes[1].boundingVolume.localMatrix())[3]);
+        CHECK(smn.x <= c.x && c.x <= smx.x && smx.y > smn.y && smx.z > smn.z);
+        CHECK(!gltfBoundingVolumeWorldAABB(s, 5, smn, smx));
+        CHECK(gltfBoundingVolumeWireframe(s, 1).size() == 192);
+    }
 }
 
 int main() {
@@ -283,6 +648,11 @@ int main() {
         CHECK(s.materials[0].base_color_tex.pixels.empty());   // warning + empty placeholder
 #endif
     }
+
+#ifdef LUX_GLTF21_FIXTURE_DIR
+    runFixtureConformance();
+    runPhase2();
+#endif
 
     std::printf("gltf21_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

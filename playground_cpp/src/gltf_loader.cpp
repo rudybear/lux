@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cctype>
 #include <iostream>
+#include <filesystem>
+#include <memory>
+#include <set>
 #include <cstdio>
 #ifdef LUX_HAVE_WEBP
 #include <webp/decode.h>
@@ -39,12 +42,35 @@ static GltfTextureData extractTextureData(const cgltf_texture_view& texView) {
                                                        : texView.texture->webp_image;
     if (!image) return result;
 
-    // Case 1: Image data is embedded in a buffer view (typical for .glb)
+    const uint8_t* rawData = nullptr;
+    size_t rawSize = 0;
+    std::vector<uint8_t> dataUriBytes;
     if (image->buffer_view && image->buffer_view->buffer && image->buffer_view->buffer->data) {
-        const uint8_t* rawData = static_cast<const uint8_t*>(image->buffer_view->buffer->data)
-                                 + image->buffer_view->offset;
-        size_t rawSize = image->buffer_view->size;
+        // Case 1: Image data is embedded in a buffer view (typical for .glb)
+        rawData = static_cast<const uint8_t*>(image->buffer_view->buffer->data) + image->buffer_view->offset;
+        rawSize = image->buffer_view->size;
+    } else if (image->uri && std::strncmp(image->uri, "data:", 5) == 0) {
+        // Case 2: base64 data URL
+        const char* comma = std::strchr(image->uri, ',');
+        const char* semi = std::strchr(image->uri, ';');
+        if (comma && semi && semi < comma && !std::strncmp(semi, ";base64", 7)) {
+            size_t n = std::strlen(comma + 1);
+            size_t outSize = (n / 4) * 3 - (n >= 1 && comma[n] == '=' ? 1 : 0) - (n >= 2 && comma[n - 1] == '=' ? 1 : 0);
+            void* out = nullptr;
+            cgltf_options o = {};
+            if (cgltf_load_buffer_base64(&o, outSize, comma + 1, &out) == cgltf_result_success && out) {
+                dataUriBytes.assign(static_cast<uint8_t*>(out), static_cast<uint8_t*>(out) + outSize);
+                std::free(out);
+                rawData = dataUriBytes.data();
+                rawSize = dataUriBytes.size();
+            }
+        }
+    } else if (image->uri && strlen(image->uri) > 0) {
+        // External image files are not handled here; GLB-embedded and data-URL images are.
+        std::cerr << "  [texture] External URI textures not supported: " << image->uri << std::endl;
+    }
 
+    if (rawData && rawSize > 0) {
         // WebP (RIFF....WEBP): core in glTF 2.1, EXT_texture_webp in 2.0. stb_image
         // has no WebP decoder; use libwebp when built with LUX_HAVE_WEBP.
         if (rawSize >= 12 && !memcmp(rawData, "RIFF", 4) && !memcmp(rawData + 8, "WEBP", 4)) {
@@ -82,13 +108,6 @@ static GltfTextureData extractTextureData(const cgltf_texture_view& texView) {
                       << stbi_failure_reason() << std::endl;
         }
     }
-    // Case 2: URI-based external file (for .gltf with separate image files)
-    else if (image->uri && strlen(image->uri) > 0) {
-        // Not handling data URIs or external files in this implementation;
-        // GLB embeds images in buffer views which is the primary use case
-        std::cerr << "  [texture] External URI textures not supported: " << image->uri << std::endl;
-    }
-
     return result;
 }
 
@@ -96,9 +115,66 @@ static GltfTextureData extractTextureData(const cgltf_texture_view& texView) {
 // Helper: read accessor data
 // ===========================================================================
 
+// Per-load context for accessors whose componentType cgltf does not model
+// (glTF 2.1: int32 5124, float64 5130, float16 5131, int64 5134, uint64 5135).
+static thread_local const cgltf_data* t_accData = nullptr;
+static thread_local const Gltf21Meta* t_accMeta = nullptr;
+
+static float halfToFloat(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 31u, man = h & 1023u;
+    float v;
+    if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31) v = man ? std::nanf("") : INFINITY;
+    else v = std::ldexp(static_cast<float>(man | 1024u), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+
+static std::vector<float> readExtendedAccessor(const cgltf_accessor* accessor, int rawType) {
+    size_t components = cgltf_num_components(accessor->type);
+    std::vector<float> result(accessor->count * components, 0.0f);
+    size_t csize = 0;
+    switch (rawType) {
+        case 5131: csize = 2; break;
+        case 5124: csize = 4; break;
+        case 5130: case 5134: case 5135: csize = 8; break;
+        default: return result;
+    }
+    if (rawType == 5134 || rawType == 5135)
+        std::cerr << "[warn] 64-bit integer accessor decoded to float32 (precision loss)" << std::endl;
+    if (accessor->is_sparse)
+        std::cerr << "[warn] sparse accessor with 2.1 component type: sparse overrides ignored" << std::endl;
+    if (!accessor->buffer_view) return result;
+    const uint8_t* base = cgltf_buffer_view_data(accessor->buffer_view);
+    if (!base) return result;
+    base += accessor->offset;
+    size_t elem = csize * components;
+    size_t stride = accessor->buffer_view->stride ? accessor->buffer_view->stride : elem;
+    for (size_t i = 0; i < accessor->count; i++) {
+        const uint8_t* e = base + i * stride;
+        for (size_t c = 0; c < components; c++) {
+            const uint8_t* p = e + c * csize;
+            float v = 0.0f;
+            switch (rawType) {
+                case 5131: { uint16_t h; std::memcpy(&h, p, 2); v = halfToFloat(h); break; }
+                case 5124: { int32_t x; std::memcpy(&x, p, 4); v = static_cast<float>(x); break; }
+                case 5130: { double x; std::memcpy(&x, p, 8); v = static_cast<float>(x); break; }
+                case 5134: { int64_t x; std::memcpy(&x, p, 8); v = static_cast<float>(x); break; }
+                case 5135: { uint64_t x; std::memcpy(&x, p, 8); v = static_cast<float>(x); break; }
+            }
+            result[i * components + c] = v;
+        }
+    }
+    return result;
+}
+
 static std::vector<float> readFloatAccessor(const cgltf_accessor* accessor) {
     std::vector<float> result;
     if (!accessor) return result;
+    if (accessor->component_type == cgltf_component_type_invalid && t_accData && t_accMeta) {
+        ptrdiff_t idx = accessor - t_accData->accessors;
+        if (idx >= 0 && static_cast<size_t>(idx) < t_accMeta->accessorComponentType.size())
+            return readExtendedAccessor(accessor, t_accMeta->accessorComponentType[idx]);
+    }
 
     size_t components = cgltf_num_components(accessor->type);
     result.resize(accessor->count * components);
@@ -562,7 +638,120 @@ GltfScene loadGltf(const std::string& path) {
     return loadGltfFromMemory(bytes.data(), bytes.size(), path);
 }
 
+// ---------------------------------------------------------------------------
+// External assets (glTF 2.1): per-load context
+// ---------------------------------------------------------------------------
+
+namespace {
+struct FileBlob {
+    std::vector<uint8_t> bytes;
+    std::string path;   // location used as the base for the asset's relative URIs
+    std::string key;    // identity (cycle detection / caching)
+    bool ok = false;
+};
+using AliasMap = std::map<std::string, FileBlob>;  // alias uri -> file entity (resolved in the declaring parent)
+
+struct LoadCtx {
+    int depth = 0;
+    std::vector<std::string> stack;                          // identities currently loading
+    std::map<std::string, std::shared_ptr<GltfScene>> cache; // by identity + alias signature
+};
+constexpr int kMaxExternalDepth = 16;
+
+std::string normalizePath(const std::string& p) {
+    if (p.empty()) return p;
+    std::error_code ec;
+    auto a = std::filesystem::absolute(std::filesystem::path(p), ec);
+    return (ec ? std::filesystem::path(p) : a).lexically_normal().generic_string();
+}
+
+std::string decodeUri(const std::string& uri) {
+    std::string out = uri;
+    cgltf_decode_uri(&out[0]);
+    out.resize(std::strlen(out.c_str()));
+    return out;
+}
+
+bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    std::streamsize sz = f.tellg();
+    f.seekg(0);
+    out.resize(static_cast<size_t>(sz));
+    return sz == 0 || bool(f.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+bool decodeDataUri(const std::string& uri, std::vector<uint8_t>& out) {
+    size_t comma = uri.find(',');
+    if (comma == std::string::npos || uri.find(";base64") == std::string::npos) return false;
+    const char* b64 = uri.c_str() + comma + 1;
+    size_t n = std::strlen(b64);
+    size_t pad = (n >= 1 && b64[n - 1] == '=') + (n >= 2 && b64[n - 2] == '=');
+    size_t outSize = (n / 4) * 3 - pad;
+    void* buf = nullptr;
+    cgltf_options o = {};
+    if (cgltf_load_buffer_base64(&o, outSize, b64, &buf) != cgltf_result_success || !buf) return false;
+    out.assign(static_cast<uint8_t*>(buf), static_cast<uint8_t*>(buf) + outSize);
+    std::free(buf);
+    return true;
+}
+
+// Resolve file `fileIdx` of the asset being loaded into bytes + base path. `aliases` are the
+// aliases supplied by THIS asset's own parent (not inherited by nested assets).
+FileBlob resolveFileEntity(const cgltf_data* data, const Gltf21Meta& meta, int fileIdx,
+                           const std::string& parentPath, const std::string& parentKey,
+                           const AliasMap& aliases) {
+    FileBlob fb;
+    if (fileIdx < 0 || fileIdx >= static_cast<int>(meta.files.size())) return fb;
+    const Gltf21File& f = meta.files[fileIdx];
+    if (f.bufferView >= 0) {
+        if (f.bufferView >= static_cast<int>(data->buffer_views_count)) return fb;
+        const cgltf_buffer_view* bv = &data->buffer_views[f.bufferView];
+        const uint8_t* p = cgltf_buffer_view_data(bv);
+        if (!p) return fb;
+        fb.bytes.assign(p, p + bv->size);
+        fb.path = parentPath;   // embedded: relative URIs resolve against the parent's base
+        fb.key = parentKey + "|bv" + std::to_string(f.bufferView);
+        fb.ok = true;
+        return fb;
+    }
+    if (f.uri.rfind("data:", 0) == 0) {
+        if (!decodeDataUri(f.uri, fb.bytes)) return fb;
+        fb.path = parentPath;
+        fb.key = parentKey + "|file" + std::to_string(fileIdx);
+        fb.ok = true;
+        return fb;
+    }
+    auto al = aliases.find(f.uri);
+    if (al != aliases.end() && al->second.ok) return al->second;
+    std::string rel = decodeUri(f.uri);
+    std::filesystem::path base = std::filesystem::path(parentPath).parent_path();
+    std::string full = (base / rel).generic_string();
+    if (!readFileBytes(full, fb.bytes)) return fb;
+    fb.path = full;
+    fb.key = normalizePath(full);
+    fb.ok = true;
+    return fb;
+}
+
+struct AccessorCtxGuard {
+    const cgltf_data* pd; const Gltf21Meta* pm;
+    AccessorCtxGuard(const cgltf_data* d, const Gltf21Meta* m) : pd(t_accData), pm(t_accMeta) { t_accData = d; t_accMeta = m; }
+    ~AccessorCtxGuard() { t_accData = pd; t_accMeta = pm; }
+};
+} // namespace
+
+static GltfScene loadAsset(const uint8_t* bytes, size_t size, const std::string& path, LoadCtx& ctx,
+                           const AliasMap& aliases, bool nested);
+
 GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::string& path) {
+    LoadCtx ctx;
+    ctx.stack.push_back(path.empty() ? std::string("<memory>") : normalizePath(path));
+    return loadAsset(bytes, size, path, ctx, AliasMap{}, false);
+}
+
+static GltfScene loadAsset(const uint8_t* bytes, size_t size, const std::string& path, LoadCtx& ctx,
+                           const AliasMap& aliases, bool nested) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
 
@@ -593,6 +782,10 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
         std::cerr << "[warn] glTF 2.1 pre-pass could not re-read JSON; 2.1 core properties ignored" << std::endl;
     }
     const bool gltf21 = meta.atLeast21;
+    if (!meta.error.empty()) {
+        cgltf_free(data);
+        throw std::runtime_error("Invalid glTF 2.1 asset: " + meta.error);
+    }
 
     if (glbVersion == 3) {
         // Assign GLB-stored buffers from chunks (explicit buffer.chunk, or the
@@ -619,7 +812,7 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
             const auto& ch = glb3.chunks[chunk];
             if (ch.encoding != 0) {
                 cgltf_free(data);
-                throw std::runtime_error("GLBv3: buffer references chunk with unknown chunkEncoding");
+                throw std::runtime_error("GLBv3: buffer references chunk with unknown chunk encoding");
             }
             if (ch.length < data->buffers[bi].size) {
                 cgltf_free(data);
@@ -630,6 +823,20 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
         }
     }
 
+    // Aliases (glTF 2.1 files[].aliases of the declaring parent) redirect this asset's buffer URIs.
+    for (size_t bi = 0; bi < data->buffers_count && !aliases.empty(); bi++) {
+        cgltf_buffer& b = data->buffers[bi];
+        if (b.data || !b.uri || std::strncmp(b.uri, "data:", 5) == 0) continue;
+        auto al = aliases.find(b.uri);
+        if (al == aliases.end() || !al->second.ok) continue;
+        if (al->second.bytes.size() < b.size) {
+            cgltf_free(data);
+            throw std::runtime_error("alias for buffer '" + std::string(b.uri) + "' is shorter than buffer.byteLength");
+        }
+        b.data = const_cast<uint8_t*>(al->second.bytes.data());
+        b.data_free_method = cgltf_data_free_method_none;
+    }
+
     result = cgltf_load_buffers(&options, data, path.c_str());
     if (result != cgltf_result_success) {
         cgltf_free(data);
@@ -638,6 +845,7 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
 
     GltfScene scene;
     scene.gltf21 = gltf21;
+    AccessorCtxGuard accGuard(data, &meta);
 
     // --- Materials ---
     for (size_t i = 0; i < data->materials_count; i++) {
@@ -1441,6 +1649,16 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
             gnode.visible = vis;
         }
 
+        if (ni < meta.nodeExternalAsset.size()) gnode.externalAsset = meta.nodeExternalAsset[ni];
+        if (ni < meta.nodeHasBoundingVolume.size() && meta.nodeHasBoundingVolume[ni]) {
+            const auto& bv = meta.nodeBoundingVolume[ni];
+            gnode.hasBoundingVolume = true;
+            gnode.boundingVolume.shape = bv.shape;
+            gnode.boundingVolume.translation = glm::vec3(bv.translation[0], bv.translation[1], bv.translation[2]);
+            gnode.boundingVolume.rotation = glm::quat(bv.rotation[3], bv.rotation[0], bv.rotation[1], bv.rotation[2]);
+            gnode.boundingVolume.scale = glm::vec3(bv.scale[0], bv.scale[1], bv.scale[2]);
+        }
+
         if (node.light) {
             // Find light index by matching pointer into data->lights array
             for (size_t li = 0; li < data->lights_count; li++) {
@@ -1491,7 +1709,7 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
     }
 
     // Root nodes from scene
-    if (data->scenes_count > 0) {
+    if (data->scenes_count > 0 && (!nested || data->scene)) {
         auto& s = data->scenes[data->scene ? cgltf_scene_index(data, data->scene) : 0];
         for (size_t i = 0; i < s.nodes_count; i++) {
             scene.rootNodes.push_back(static_cast<int>(cgltf_node_index(data, s.nodes[i])));
@@ -1790,8 +2008,241 @@ GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::strin
         }
     }
 
+    // --- glTF 2.1 shapes + uniqueIds ---
+    for (const auto& sh : meta.shapes) {
+        GltfShape g;
+        g.name = sh.name; g.type = sh.type;
+        g.boxSize = glm::vec3(sh.size[0], sh.size[1], sh.size[2]);
+        g.radius = sh.radius;
+        g.height = sh.height > 0.0f ? sh.height : 1.0f;
+        g.radiusTop = sh.radiusTop; g.radiusBottom = sh.radiusBottom;
+        g.sizeX = sh.sizeX; g.sizeZ = sh.sizeZ;
+        g.mesh = sh.mesh;
+        scene.shapes.push_back(std::move(g));
+    }
+    for (const auto& kv : meta.uniqueIds) {
+        GltfUniqueId u;
+        u.pointer = kv.second;
+        // /<collection>/<index>
+        size_t s2 = kv.second.find('/', 1);
+        if (!kv.second.empty() && kv.second[0] == '/' && s2 != std::string::npos &&
+            kv.second.find('/', s2 + 1) == std::string::npos) {
+            std::string idx = kv.second.substr(s2 + 1);
+            if (!idx.empty() && std::all_of(idx.begin(), idx.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                u.collection = kv.second.substr(1, s2 - 1);
+                u.index = std::atoi(idx.c_str());
+            }
+        }
+        if (u.collection == "nodes" && !scene.nodeUniqueIds.count(u.index)) scene.nodeUniqueIds[u.index] = kv.first;
+        scene.uniqueIds[kv.first] = std::move(u);
+    }
+
+    // --- glTF 2.1 external assets ---
+    {
+        struct NestedRec { std::shared_ptr<GltfScene> sc; size_t matOff = 0, meshOff = 0, rangeOff = 0, shapeOff = 0; };
+        std::map<std::string, NestedRec> merged;
+        const std::string selfKey = !ctx.stack.empty() ? ctx.stack.back() : std::string();
+        const size_t origNodeCount = scene.nodes.size();
+        try {
+        for (size_t ni = 0; ni < origNodeCount; ni++) {
+            int ea = scene.nodes[ni].externalAsset;
+            if (ea < 0) continue;
+            if (ea >= static_cast<int>(meta.externalAssetFile.size()))
+                throw std::runtime_error("node " + std::to_string(ni) + ": externalAsset index out of range");
+            int fileIdx = meta.externalAssetFile[ea];
+            if (fileIdx < 0 || fileIdx >= static_cast<int>(meta.files.size()))
+                throw std::runtime_error("externalAssets[" + std::to_string(ea) + "].file does not reference a file");
+            const std::string& mime = meta.files[fileIdx].mimeType;
+            if (mime != "model/gltf+json" && mime != "model/gltf-binary")
+                throw std::runtime_error("externalAssets[" + std::to_string(ea) + "]: file mimeType must be model/gltf+json or model/gltf-binary");
+
+            // Aliases declared by this file entity apply only to the nested asset.
+            AliasMap childAliases;
+            std::string aliasSig;
+            for (const auto& al : meta.files[fileIdx].aliases) {
+                FileBlob target = resolveFileEntity(data, meta, al.second, path, selfKey, aliases);
+                if (!target.ok) {
+                    std::cerr << "[warn] alias '" << al.first << "' target file could not be resolved" << std::endl;
+                    continue;
+                }
+                aliasSig += "|" + al.first + "=" + target.key;
+                childAliases[al.first] = std::move(target);
+            }
+            FileBlob fb = resolveFileEntity(data, meta, fileIdx, path, selfKey, aliases);
+            if (!fb.ok)
+                throw std::runtime_error("external asset file '" + meta.files[fileIdx].uri + "' could not be loaded");
+            const std::string key = fb.key + aliasSig;
+            if (std::find(ctx.stack.begin(), ctx.stack.end(), fb.key) != ctx.stack.end() ||
+                ctx.depth + 1 > kMaxExternalDepth)
+                throw std::runtime_error("external asset cycle detected at '" + meta.files[fileIdx].uri + "'");
+
+            auto& rec = merged[key];
+            if (!rec.sc) {
+                auto cit = ctx.cache.find(key);
+                if (cit != ctx.cache.end()) {
+                    rec.sc = cit->second;
+                } else {
+                    ctx.stack.push_back(fb.key);
+                    ctx.depth++;
+                    try {
+                        rec.sc = std::make_shared<GltfScene>(
+                            loadAsset(fb.bytes.data(), fb.bytes.size(), fb.path, ctx, childAliases, true));
+                    } catch (...) { ctx.stack.pop_back(); ctx.depth--; throw; }
+                    ctx.stack.pop_back();
+                    ctx.depth--;
+                    ctx.cache[key] = rec.sc;
+                    scene.externalAssetsLoaded++;
+                }
+                const GltfScene& ch = *rec.sc;
+                if (ch.splat_data.has_splats)
+                    std::cerr << "[warn] KHR_gaussian_splatting data in an external asset is not instantiated" << std::endl;
+                // Geometry + materials are merged once per distinct nested asset and shared by all instances.
+                rec.matOff = scene.materials.size();
+                rec.meshOff = scene.meshes.size();
+                rec.rangeOff = scene.meshPrimitiveRanges.size();
+                rec.shapeOff = scene.shapes.size();
+                for (const auto& m : ch.materials) scene.materials.push_back(m);
+                for (const auto& m : ch.meshes) {
+                    GltfMesh mc = m;
+                    mc.materialIndex += static_cast<int>(rec.matOff);
+                    scene.meshes.push_back(std::move(mc));
+                }
+                for (const auto& r : ch.meshPrimitiveRanges)
+                    scene.meshPrimitiveRanges.push_back({r.first + rec.meshOff, r.second});
+                for (const auto& sh : ch.shapes) {
+                    GltfShape sc = sh;
+                    if (sc.mesh >= 0) sc.mesh += static_cast<int>(rec.rangeOff);
+                    scene.shapes.push_back(std::move(sc));
+                }
+            }
+            const GltfScene& ch = *rec.sc;
+
+            // Per-instance distinct copy of the nested default scene's node subtrees.
+            std::map<int, int> remap;
+            std::vector<int> order;
+            std::function<void(int)> collect = [&](int n) {
+                if (n < 0 || n >= static_cast<int>(ch.nodes.size()) || remap.count(n)) return;
+                remap[n] = -1;
+                order.push_back(n);
+                for (int c : ch.nodes[n].children) collect(c);
+            };
+            for (int r : ch.rootNodes) collect(r);
+            for (int n : order) {
+                remap[n] = static_cast<int>(scene.nodes.size());
+                scene.nodes.push_back(ch.nodes[n]);
+            }
+            for (int n : order) {
+                GltfNode& nn = scene.nodes[remap[n]];
+                nn.fromExternalAsset = true;
+                nn.parent = -1;
+                if (nn.meshIndex >= 0) nn.meshIndex += static_cast<int>(rec.rangeOff);
+                if (nn.hasBoundingVolume && nn.boundingVolume.shape >= 0) nn.boundingVolume.shape += static_cast<int>(rec.shapeOff);
+                if (nn.lightIndex >= 0 && nn.lightIndex < static_cast<int>(ch.lights.size())) {
+                    scene.lights.push_back(ch.lights[nn.lightIndex]);
+                    scene.lights.back().visible = true;
+                    nn.lightIndex = static_cast<int>(scene.lights.size()) - 1;
+                } else nn.lightIndex = -1;
+                if (nn.cameraIndex >= 0 && nn.cameraIndex < static_cast<int>(ch.cameras.size())) {
+                    scene.cameras.push_back(ch.cameras[nn.cameraIndex]);
+                    nn.cameraIndex = static_cast<int>(scene.cameras.size()) - 1;
+                } else nn.cameraIndex = -1;
+                std::vector<int> kids;
+                for (int c : nn.children) { auto it = remap.find(c); if (it != remap.end()) kids.push_back(it->second); }
+                nn.children = std::move(kids);
+                for (int c : nn.children) scene.nodes[c].parent = remap[n];
+            }
+            for (const auto& tr : ch.visibilityTracks) {
+                auto it = remap.find(tr.node);
+                if (it == remap.end()) continue;
+                VisibilityTrack t2 = tr;
+                t2.node = it->second;
+                scene.visibilityTracks.push_back(std::move(t2));
+            }
+            for (int r : ch.rootNodes) {
+                auto it = remap.find(r);
+                if (it == remap.end()) continue;
+                scene.nodes[it->second].parent = static_cast<int>(ni);
+                scene.nodes[ni].children.push_back(it->second);
+            }
+            scene.externalAssetInstances++;
+        }
+        } catch (...) { cgltf_free(data); throw; }
+    }
+
     cgltf_free(data);
     return scene;
+}
+
+const GltfUniqueId* findUniqueId(const GltfScene& scene, const std::string& uid) {
+    auto it = scene.uniqueIds.find(uid);
+    return it == scene.uniqueIds.end() ? nullptr : &it->second;
+}
+
+int findNodeByUniqueId(const GltfScene& scene, const std::string& uid) {
+    const GltfUniqueId* u = findUniqueId(scene, uid);
+    return (u && u->collection == "nodes" && u->index < static_cast<int>(scene.nodes.size())) ? u->index : -1;
+}
+
+bool gltfBoundingVolumeWorldAABB(const GltfScene& scene, int nodeIndex, glm::vec3& outMin, glm::vec3& outMax) {
+    if (nodeIndex < 0 || nodeIndex >= static_cast<int>(scene.nodes.size())) return false;
+    const GltfNode& n = scene.nodes[nodeIndex];
+    if (!n.hasBoundingVolume) return false;
+    int si = n.boundingVolume.shape;
+    if (si < 0 || si >= static_cast<int>(scene.shapes.size())) return false;
+    const GltfShape& sh = scene.shapes[si];
+    glm::mat4 M = n.worldTransform * n.boundingVolume.localMatrix();
+    if (sh.type == "sphere") {
+        // Exact AABB of an affine image of a sphere: half-extent_i = r * |row_i(linear)|.
+        glm::vec3 c = glm::vec3(M[3]);
+        glm::vec3 e;
+        for (int i = 0; i < 3; i++) e[i] = sh.radius * glm::length(glm::vec3(M[0][i], M[1][i], M[2][i]));
+        outMin = c - e; outMax = c + e;
+        return true;
+    }
+    if (sh.type == "box") {
+        glm::vec3 h = sh.boxSize * 0.5f;
+        outMin = glm::vec3(1e30f); outMax = glm::vec3(-1e30f);
+        for (int k = 0; k < 8; k++) {
+            glm::vec3 p((k & 1) ? h.x : -h.x, (k & 2) ? h.y : -h.y, (k & 4) ? h.z : -h.z);
+            glm::vec3 w = glm::vec3(M * glm::vec4(p, 1.0f));
+            outMin = glm::min(outMin, w); outMax = glm::max(outMax, w);
+        }
+        return true;
+    }
+    return false;
+}
+
+std::vector<glm::vec3> gltfBoundingVolumeWireframe(const GltfScene& scene, int nodeIndex) {
+    std::vector<glm::vec3> lines;
+    if (nodeIndex < 0 || nodeIndex >= static_cast<int>(scene.nodes.size())) return lines;
+    const GltfNode& n = scene.nodes[nodeIndex];
+    if (!n.hasBoundingVolume || n.boundingVolume.shape < 0 ||
+        n.boundingVolume.shape >= static_cast<int>(scene.shapes.size())) return lines;
+    const GltfShape& sh = scene.shapes[n.boundingVolume.shape];
+    glm::mat4 M = n.worldTransform * n.boundingVolume.localMatrix();
+    auto W = [&](glm::vec3 p) { return glm::vec3(M * glm::vec4(p, 1.0f)); };
+    if (sh.type == "box") {
+        glm::vec3 h = sh.boxSize * 0.5f;
+        for (int k = 0; k < 8; k++)
+            for (int b = 0; b < 3; b++) {
+                if (k & (1 << b)) continue;
+                int k2 = k | (1 << b);
+                auto corner = [&](int q) { return glm::vec3((q & 1) ? h.x : -h.x, (q & 2) ? h.y : -h.y, (q & 4) ? h.z : -h.z); };
+                lines.push_back(W(corner(k))); lines.push_back(W(corner(k2)));
+            }
+    } else if (sh.type == "sphere") {
+        const int seg = 32;
+        for (int axis = 0; axis < 3; axis++)
+            for (int i = 0; i < seg; i++) {
+                float a0 = 6.2831853f * i / seg, a1 = 6.2831853f * (i + 1) / seg;
+                auto pt = [&](float a) {
+                    float c = std::cos(a) * sh.radius, s2 = std::sin(a) * sh.radius;
+                    return axis == 0 ? glm::vec3(0, c, s2) : axis == 1 ? glm::vec3(c, 0, s2) : glm::vec3(c, s2, 0);
+                };
+                lines.push_back(W(pt(a0))); lines.push_back(W(pt(a1)));
+            }
+    }
+    return lines;
 }
 
 bool isNodeEffectivelyVisible(const GltfScene& scene, int nodeIndex) {

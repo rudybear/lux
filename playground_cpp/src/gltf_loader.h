@@ -8,6 +8,8 @@
  */
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <string>
 #include <vector>
 #include <array>
@@ -96,6 +98,38 @@ struct GltfMaterial {
     std::unordered_map<std::string, std::array<float, 4>> custom_vec_properties;
 };
 
+// glTF 2.1 shape (top-level `shapes`). Dimensions use the spec defaults when absent.
+struct GltfShape {
+    std::string name;
+    std::string type;                 // box, sphere, capsule, cylinder, plane, mesh, convexMesh, or custom
+    glm::vec3 boxSize{1.0f};
+    float radius = 0.5f;              // sphere
+    float height = 1.0f;              // capsule (default 1) / cylinder (default 2)
+    float radiusTop = 0.5f, radiusBottom = 0.5f;
+    float sizeX = 0.0f, sizeZ = 0.0f; // plane; 0 = infinite
+    int mesh = -1;                    // glTF mesh index (mesh / convexMesh)
+};
+
+// glTF 2.1 node.boundingVolume: a box/sphere shape with its own TRS, applied before the node's transform.
+struct GltfBoundingVolume {
+    int shape = -1;                   // index into GltfScene::shapes
+    glm::vec3 translation{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 scale{1.0f};
+    glm::mat4 localMatrix() const {
+        return glm::translate(glm::mat4(1.0f), translation) * glm::mat4_cast(rotation) *
+               glm::scale(glm::mat4(1.0f), scale);
+    }
+};
+
+// glTF 2.1 unique ID (top-level `uniqueIds`): a JSON pointer, split into collection/index when it
+// has the form /<collection>/<index> (e.g. /nodes/3); otherwise collection is empty.
+struct GltfUniqueId {
+    std::string pointer;
+    std::string collection;
+    int index = -1;
+};
+
 struct GltfNode {
     std::string name;
     glm::mat4 localTransform{1.0f};
@@ -109,6 +143,14 @@ struct GltfNode {
     // AND KHR_node_visibility). Effective visibility = own && all ancestors.
     // Hides the node's meshes (and its subtree's); cameras/lights are unaffected.
     bool visible = true;
+    // glTF 2.1: bounding volume of this node (index into GltfScene::shapes), if any.
+    bool hasBoundingVolume = false;
+    GltfBoundingVolume boundingVolume;
+    // glTF 2.1: index into the owning asset's externalAssets (-1 if none). The nested asset's
+    // default-scene roots were attached to `children` at load time (distinct copy per node).
+    int externalAsset = -1;
+    // True for nodes copied from an external asset instance.
+    bool fromExternalAsset = false;
 };
 
 // glTF 2.1 animation channel targeting a node's `visible` (STEP, uint8 output).
@@ -263,7 +305,31 @@ struct GltfScene {
     bool gltf21 = false;
     // glTF 2.1 `visible` animation channels (call applyVisibilityAnimation per frame)
     std::vector<VisibilityTrack> visibilityTracks;
+    // glTF 2.1 shapes and bounding volumes (node.boundingVolume -> shapes[]).
+    std::vector<GltfShape> shapes;
+    // glTF 2.1 uniqueIds of this (top-level) asset: uid -> pointer. Nested assets have their own namespace.
+    std::unordered_map<std::string, GltfUniqueId> uniqueIds;
+    // node index -> uid (first uid pointing at that node), for UI display.
+    std::unordered_map<int, std::string> nodeUniqueIds;
+    // glTF 2.1 external assets: number of node copies instantiated from nested assets (recursively
+    // counted at each level), and number of distinct nested files loaded.
+    int externalAssetInstances = 0;
+    int externalAssetsLoaded = 0;
 };
+
+/// Look up a uid. Returns nullptr when absent.
+const GltfUniqueId* findUniqueId(const GltfScene& scene, const std::string& uid);
+/// Node index for a uid of the form /nodes/N, else -1.
+int findNodeByUniqueId(const GltfScene& scene, const std::string& uid);
+
+/// World-space axis-aligned bounds of a node's boundingVolume (box/sphere; conservative under
+/// non-uniform scale/skew). Uses the node's worldTransform (call flattenScene first). False if the
+/// node has no usable box/sphere bounding volume.
+bool gltfBoundingVolumeWorldAABB(const GltfScene& scene, int nodeIndex, glm::vec3& outMin, glm::vec3& outMax);
+
+/// World-space line list (pairs of points) outlining the node's bounding volume (box edges / three
+/// sphere rings), for debug overlays. Empty if no usable bounding volume.
+std::vector<glm::vec3> gltfBoundingVolumeWireframe(const GltfScene& scene, int nodeIndex);
 
 struct DrawItem {
     glm::mat4 worldTransform;

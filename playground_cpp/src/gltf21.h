@@ -59,6 +59,31 @@ struct Gltf21VisibilityChannel {
     bool step = true;
 };
 
+struct Gltf21File {
+    std::string uri;                 // empty if bufferView is used
+    int bufferView = -1;
+    std::string mimeType;
+    std::vector<std::pair<std::string, int>> aliases;   // alias string -> index into files
+};
+
+struct Gltf21Shape {
+    std::string name;
+    std::string type;                // box, sphere, capsule, cylinder, plane, mesh, convexMesh, or custom
+    float size[3] = {1, 1, 1};       // box
+    float radius = 0.5f;             // sphere
+    float height = -1.0f;            // capsule/cylinder (<0: type default)
+    float radiusTop = 0.5f, radiusBottom = 0.5f;
+    float sizeX = 0.0f, sizeZ = 0.0f;  // plane; 0 = infinite
+    int mesh = -1;                   // mesh / convexMesh
+};
+
+struct Gltf21BoundingVolume {
+    int shape = -1;
+    float translation[3] = {0, 0, 0};
+    float rotation[4] = {0, 0, 0, 1};   // xyzw
+    float scale[3] = {1, 1, 1};
+};
+
 struct Gltf21Meta {
     std::string minVersion;              // empty if absent
     bool atLeast21 = false;
@@ -71,7 +96,23 @@ struct Gltf21Meta {
     // per material: core emissiveStrength, <0 if unset
     std::vector<float> materialEmissiveStrength;
     std::vector<Gltf21VisibilityChannel> visibilityChannels;  // core `visible` target path
+
+    // --- phase 2 ---
+    std::vector<int> accessorComponentType;     // raw JSON componentType per accessor (cgltf drops 5124/5130/5131/5134/5135)
+    std::vector<int> nodeExternalAsset;         // per node, -1 if none
+    std::vector<Gltf21File> files;
+    std::vector<int> externalAssetFile;         // externalAssets[i].file
+    std::vector<Gltf21Shape> shapes;
+    std::vector<signed char> nodeHasBoundingVolume;
+    std::vector<Gltf21BoundingVolume> nodeBoundingVolume;
+    std::vector<std::pair<std::string, std::string>> uniqueIds;  // uid -> JSON pointer (file order)
+    // Non-empty when the document violates a loader-enforced rule (uid chars, unresolved
+    // uid pointers, node with both externalAsset and mesh). Loaders must refuse the asset.
+    std::string error;
 };
+
+/// Resolve an RFC 6901 pointer string against the glTF JSON (true if it points at an element).
+bool gltf21PointerResolves(const char* json, size_t size, const std::string& pointer);
 
 /// Parse the glTF JSON text. Returns false only on malformed JSON.
 bool gltf21ParseMeta(const char* json, size_t size, Gltf21Meta& out);
