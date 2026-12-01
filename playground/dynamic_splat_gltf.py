@@ -17,7 +17,6 @@ and `evaluate_at`.
 from __future__ import annotations
 
 import json
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,22 +82,12 @@ class DynamicSplatAsset:
 
 
 def _read_glb(path: Path) -> tuple[dict, bytes]:
-    data = path.read_bytes()
-    magic, _ver, _len = struct.unpack_from("<III", data, 0)
-    if magic != 0x46546C67:
-        raise ValueError(f"{path} is not a GLB file")
-    off, gltf, bin_data = 12, None, b""
-    while off < len(data):
-        clen, ctype = struct.unpack_from("<II", data, off)
-        chunk = data[off + 8: off + 8 + clen]
-        if ctype == 0x4E4F534A:
-            gltf = json.loads(chunk)
-        elif ctype == 0x004E4942:
-            bin_data = chunk
-        off += 8 + clen
-    if gltf is None:
-        raise ValueError(f"{path}: no JSON chunk found")
-    return gltf, bin_data
+    """Read GLBv2/GLBv3 via the shared container parser in gltf_loader."""
+    try:
+        from .gltf_loader import read_glb_json_and_buffer0
+    except ImportError:  # imported as a top-level module
+        from gltf_loader import read_glb_json_and_buffer0
+    return read_glb_json_and_buffer0(path)
 
 
 def _read_accessor(gltf: dict, bin_data: bytes, index: int) -> np.ndarray:

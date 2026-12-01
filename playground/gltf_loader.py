@@ -819,6 +819,17 @@ def resolve_buffers(raw: dict, chunks, glb_version: int, base_dir: Path) -> list
     return out
 
 
+def read_glb_json_and_buffer0(path) -> tuple:
+    """Read a GLBv2/GLBv3 file; return (main_json_dict, buffer0_bytes_or_b"").
+
+    Shared by the harness/splat readers that only need buffer 0.
+    """
+    path = Path(path)
+    raw, chunks, version = parse_glb(path.read_bytes())
+    bufs = resolve_buffers(raw, chunks, version, path.parent) if raw.get("buffers") else []
+    return raw, (bufs[0] if bufs and bufs[0] is not None else b"")
+
+
 def _buffer_bytes(gltf, buffer_index: int) -> Optional[bytes]:
     bufs = getattr(gltf, "_lux_buffers", None) or []
     if buffer_index is None or not (0 <= buffer_index < len(bufs)):

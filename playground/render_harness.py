@@ -207,23 +207,8 @@ def load_splat_glb(path: Path) -> dict:
         num_splats  int
         has_mesh    bool    - True if non-POINTS mesh geometry also exists
     """
-    data = path.read_bytes()
-    magic, version, length = struct.unpack_from('<III', data, 0)
-    if magic != 0x46546C67:
-        raise ValueError(f"Not a GLB file: bad magic 0x{magic:08X}")
-
-    # JSON chunk
-    json_len, json_type = struct.unpack_from('<II', data, 12)
-    if json_type != 0x4E4F534A:
-        raise ValueError("GLB: first chunk is not JSON")
-    gltf = json.loads(data[20:20 + json_len])
-
-    # BIN chunk
-    bin_off = 20 + json_len
-    bin_len, bin_type = struct.unpack_from('<II', data, bin_off)
-    if bin_type != 0x004E4942:
-        raise ValueError("GLB: second chunk is not BIN")
-    bin_data = data[bin_off + 8:bin_off + 8 + bin_len]
+    from gltf_loader import read_glb_json_and_buffer0
+    gltf, bin_data = read_glb_json_and_buffer0(path)
 
     accessors = gltf['accessors']
     buffer_views = gltf['bufferViews']
