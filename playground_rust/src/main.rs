@@ -5,6 +5,7 @@
 
 mod camera;
 mod deferred_renderer;
+pub mod gltf21;
 pub mod gltf_loader;
 mod mesh_renderer;
 mod meshlet;

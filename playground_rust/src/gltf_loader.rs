@@ -163,6 +163,9 @@ pub struct GltfNode {
     pub light_index: i32,
     pub children: Vec<usize>,
     pub parent: i32,
+    /// Own visibility (core `visible` when minVersion >= 2.1, and/or
+    /// KHR_node_visibility). Effective visibility also needs all ancestors visible.
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -452,14 +455,19 @@ pub fn flatten_scene(scene: &mut GltfScene) -> Vec<DrawItem> {
         scene: &mut GltfScene,
         node_idx: usize,
         parent_world: Mat4,
+        parent_visible: bool,
         items: &mut Vec<DrawItem>,
     ) {
         let local = scene.nodes[node_idx].local_transform;
         let world = parent_world * local;
         scene.nodes[node_idx].world_transform = world;
 
+        // Hidden node => whole subtree hidden (transforms are still computed
+        // so cameras/lights keep working; cameras are unaffected by visibility).
+        let visible = parent_visible && scene.nodes[node_idx].visible;
+
         let mesh_idx = scene.nodes[node_idx].mesh_index;
-        if mesh_idx >= 0 {
+        if mesh_idx >= 0 && visible {
             let mi = mesh_idx as usize;
             if mi < scene.mesh_primitive_ranges.len() {
                 let (start, count) = scene.mesh_primitive_ranges[mi];
@@ -482,7 +490,7 @@ pub fn flatten_scene(scene: &mut GltfScene) -> Vec<DrawItem> {
         let children: Vec<usize> = scene.nodes[node_idx].children.clone();
         for child in children {
             if child < scene.nodes.len() {
-                traverse(scene, child, world, items);
+                traverse(scene, child, world, visible, items);
             }
         }
     }
@@ -490,7 +498,7 @@ pub fn flatten_scene(scene: &mut GltfScene) -> Vec<DrawItem> {
     let roots: Vec<usize> = scene.root_nodes.clone();
     for root in roots {
         if root < scene.nodes.len() {
-            traverse(scene, root, Mat4::IDENTITY, &mut items);
+            traverse(scene, root, Mat4::IDENTITY, true, &mut items);
         }
     }
 
@@ -632,53 +640,50 @@ fn extract_texture(
 /// Import glTF without validation (KHR_gaussian_splatting uses custom attribute
 /// names like "KHR_gaussian_splatting:ROTATION" that the gltf crate's strict
 /// validation rejects as invalid semantic names).
-fn import_without_validation(path: &Path) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>), String> {
+///
+/// The GLB container (v2 and v3), buffers and images are handled by
+/// `crate::gltf21`; the `gltf` crate only ever sees the main JSON. Returns the
+/// raw JSON value as well.
+fn import_without_validation(path: &Path) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>, JsonValue), String> {
     let file_data = std::fs::read(path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let gltf_data = gltf::Gltf::from_slice_without_validation(&file_data)
+    let container = crate::gltf21::Container::from_bytes(file_data)
         .map_err(|e| format!("Failed to parse glTF {}: {}", path.display(), e))?;
-    let base = path.parent();
-    let blob = gltf_data.blob;
-    let document = gltf_data.document;
-    let buffers = gltf::import_buffers(&document, base, blob)
-        .map_err(|e| format!("Failed to load glTF buffers {}: {}", path.display(), e))?;
-    let images = gltf::import_images(&document, base, &buffers)
-        .map_err(|e| format!("Failed to load glTF images {}: {}", path.display(), e))?;
-    Ok((document, buffers, images))
-}
-
-/// Read the raw glTF JSON document as a `serde_json::Value`, bypassing the
-/// `gltf` crate's typed attribute model entirely.
-///
-/// This is needed because the `gltf` crate's `Semantic` enum only recognizes
-/// a fixed set of attribute names (POSITION, NORMAL, COLOR_0, ...); custom
-/// namespaced attribute semantics like `KHR_gaussian_splatting:ROTATION`
-/// (the ratified KHR_gaussian_splatting layout) are silently dropped by
-/// `Primitive::attributes()`, even with strict validation disabled. Reading
-/// the raw JSON lets us see every attribute key exactly as authored.
-fn read_raw_gltf_json(path: &Path) -> Option<JsonValue> {
-    let data = std::fs::read(path).ok()?;
-    // GLB: 12-byte header (magic, version, length) then a JSON chunk
-    // (length:u32, type:u32 == 0x4E4F534A, then the JSON bytes).
-    if data.len() >= 20 && &data[0..4] == b"glTF" {
-        let chunk_len = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
-        let json_start: usize = 20;
-        let json_end = json_start.checked_add(chunk_len)?;
-        if json_end > data.len() {
-            return None;
-        }
-        serde_json::from_slice(&data[json_start..json_end]).ok()
+    let gltf_data = if container.json_patched {
+        gltf::Gltf::from_slice_without_validation(&container.json_bytes())
     } else {
-        // Plain .gltf JSON file
-        serde_json::from_slice(&data).ok()
+        // Hand the crate the pristine JSON bytes (avoids a re-serialise).
+        match &container.glb {
+            Some(glb) => {
+                let c = glb.chunks.iter().find(|c| c.ty == crate::gltf21::CHUNK_JSON).unwrap();
+                gltf::Gltf::from_slice_without_validation(&container.data[c.start..c.start + c.len])
+            }
+            None => gltf::Gltf::from_slice_without_validation(&container.data),
+        }
     }
+    .map_err(|e| format!("Failed to parse glTF {}: {}", path.display(), e))?;
+    let base = path.parent();
+    let document = gltf_data.document;
+    let buffers = crate::gltf21::resolve_buffers(&container, base)
+        .map_err(|e| format!("Failed to load glTF buffers {}: {}", path.display(), e))?;
+    let images = crate::gltf21::import_images(&container, &buffers, base);
+    Ok((document, buffers, images, container.json))
 }
 
 /// Load a .glb or .gltf file.
 pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
-    let (document, buffers, images) =
+    let (document, buffers, images, raw_json) =
         import_without_validation(path)?;
-    let raw_gltf = read_raw_gltf_json(path);
+    let raw_gltf: Option<JsonValue> = Some(raw_json);
+    let node_own_visible: Vec<bool> = crate::gltf21::own_node_visibility(raw_gltf.as_ref().unwrap());
+    let node_effective_visible = crate::gltf21::effective_node_visibility(raw_gltf.as_ref().unwrap());
+    let n_vis_anim = crate::gltf21::count_visibility_animation_channels(raw_gltf.as_ref().unwrap());
+    if n_vis_anim > 0 {
+        log::warn!(
+            "{} animation channel(s) target node visibility; the playground has no node-animation player, so animated visibility is parsed but not applied",
+            n_vis_anim
+        );
+    }
 
     info!("Loaded glTF: {} images, {} materials", images.len(), document.materials().len());
 
@@ -785,7 +790,13 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
             };
 
         let ior = mat.ior().unwrap_or(1.5);
-        let emissive_strength = mat.emissive_strength().unwrap_or(1.0);
+        // Core glTF 2.1 `emissiveStrength` (gated on minVersion) and
+        // KHR_materials_emissive_strength map to the same value.
+        let emissive_strength = mat
+            .index()
+            .and_then(|i| raw_gltf.as_ref().and_then(|j| crate::gltf21::core_emissive_strength(j, i)))
+            .or_else(|| mat.emissive_strength())
+            .unwrap_or(1.0);
         let is_unlit = mat.unlit();
 
         let mat_name = mat.name().unwrap_or("unnamed").to_string();
@@ -868,29 +879,59 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
             }
             let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
 
-            let positions: Vec<[f32; 3]> = reader
-                .read_positions()
-                .map(|iter| iter.collect())
-                .unwrap_or_default();
+            // Vertex attributes: the gltf crate's typed readers only accept
+            // float accessors (and normalised-int texcoords), so quantized
+            // attributes (glTF 2.1 / KHR_mesh_quantization) go through
+            // `gltf21::read_accessor_floats`, which converts int8/uint8/
+            // int16/uint16 (normalised or by value) to f32.
+            let read_vec = |sem: gltf::Semantic, n: usize| -> Vec<f32> {
+                prim.get(&sem)
+                    .and_then(|acc| crate::gltf21::read_accessor_floats(&acc, &buffers))
+                    .filter(|(_, c)| *c >= n)
+                    .map(|(v, c)| {
+                        if c == n { v } else {
+                            v.chunks(c).flat_map(|ch| ch[..n].iter().copied()).collect()
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+
+            let positions: Vec<[f32; 3]> = read_vec(gltf::Semantic::Positions, 3)
+                .chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
 
             if positions.is_empty() {
                 continue;
             }
 
-            let normals: Vec<[f32; 3]> = reader
-                .read_normals()
-                .map(|iter| iter.collect())
-                .unwrap_or_default();
+            let normals: Vec<[f32; 3]> = read_vec(gltf::Semantic::Normals, 3)
+                .chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
 
-            let texcoords: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|iter| iter.into_f32().collect())
-                .unwrap_or_default();
+            // The vertex format has a single UV set. Use the set the material
+            // references (its base-colour texture, else the first textured
+            // slot); if the primitive lacks that set (TEXCOORD_n gaps are legal
+            // in 2.1) fall back to the lowest set present. Never assumes set 0.
+            let wanted_set = {
+                let m = prim.material();
+                let pbr = m.pbr_metallic_roughness();
+                pbr.base_color_texture().map(|t| t.tex_coord())
+                    .or_else(|| m.normal_texture().map(|t| t.tex_coord()))
+                    .or_else(|| pbr.metallic_roughness_texture().map(|t| t.tex_coord()))
+                    .or_else(|| m.emissive_texture().map(|t| t.tex_coord()))
+                    .or_else(|| m.occlusion_texture().map(|t| t.tex_coord()))
+                    .unwrap_or(0)
+            };
+            let uv_set = if prim.get(&gltf::Semantic::TexCoords(wanted_set)).is_some() {
+                Some(wanted_set)
+            } else {
+                (0..8u32).find(|&s| prim.get(&gltf::Semantic::TexCoords(s)).is_some())
+            };
+            let texcoords: Vec<[f32; 2]> = uv_set
+                .map(|s| read_vec(gltf::Semantic::TexCoords(s), 2))
+                .unwrap_or_default()
+                .chunks_exact(2).map(|c| [c[0], c[1]]).collect();
 
-            let tangents: Vec<[f32; 4]> = reader
-                .read_tangents()
-                .map(|iter| iter.collect())
-                .unwrap_or_default();
+            let tangents: Vec<[f32; 4]> = read_vec(gltf::Semantic::Tangents, 4)
+                .chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
 
             let has_tangents = !tangents.is_empty();
 
@@ -1059,6 +1100,19 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
     };
 
     for (mi, mesh) in document.meshes().enumerate() {
+        // Splats on invisible nodes are skipped: if every node referencing this
+        // mesh is effectively hidden, do not load its splat primitives.
+        {
+            let owners: Vec<usize> = document.nodes()
+                .filter(|n| n.mesh().map(|m| m.index()) == Some(mi))
+                .map(|n| n.index())
+                .collect();
+            if !owners.is_empty()
+                && owners.iter().all(|&ni| !node_effective_visible.get(ni).copied().unwrap_or(true))
+            {
+                continue;
+            }
+        }
         for prim in mesh.primitives() {
             // glTF mode 0 = POINTS
             if prim.mode() != gltf::mesh::Mode::Points {
@@ -1597,6 +1651,7 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
             light_index,
             children,
             parent: -1,
+            visible: node_own_visible.get(node.index()).copied().unwrap_or(true),
         });
     }
 
@@ -2068,5 +2123,82 @@ mod dynamic_splats_tests {
                 assert!(seg.index.contains(&idx));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gltf21_loader_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn build_v3(json: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let j = serde_json::to_vec(json).unwrap();
+        let mut body = Vec::new();
+        let mut chunk = |ty: u32, p: &[u8], last: bool| {
+            body.extend_from_slice(&ty.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(p.len() as u64).to_le_bytes());
+            body.extend_from_slice(p);
+            while !last && body.len() % 8 != 0 { body.push(0); }
+        };
+        chunk(crate::gltf21::CHUNK_JSON, &j, false);
+        chunk(crate::gltf21::CHUNK_BIN, bin, true);
+        let mut o = b"glTF".to_vec();
+        o.extend_from_slice(&3u32.to_le_bytes());
+        o.extend_from_slice(&((16 + body.len()) as u64).to_le_bytes());
+        o.extend(body);
+        o
+    }
+
+    #[test]
+    fn loads_glbv3_with_gltf21_features() {
+        // WebP image (lossless) generated in-test.
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255], 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut bin = vec![0u8, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]; // 3x VEC3 i8 (by value) + pad -> 12 bytes
+        bin.extend_from_slice(&[0, 0, 255, 0, 0, 255]); // 3x VEC2 u8 normalized TEXCOORD_1 -> 6 bytes
+        bin.extend_from_slice(&[0, 0]);
+        let webp_off = bin.len();
+        bin.extend_from_slice(&webp);
+        let j = json!({
+            "asset": {"version": "2.0", "minVersion": "2.1"},
+            "scene": 0, "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0, "visible": false}, {"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_1": 1}, "material": 0}]}],
+            "materials": [{"emissiveStrength": 3.5,
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "texCoord": 1}}}],
+            "textures": [{"source": 0}],
+            "images": [{"bufferView": 2, "mimeType": "image/webp"}],
+            "buffers": [{"byteLength": bin.len(), "chunk": 1}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 9},
+                {"buffer": 0, "byteOffset": 12, "byteLength": 6},
+                {"buffer": 0, "byteOffset": webp_off, "byteLength": webp.len()}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5120, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC2"}]
+        });
+        let path = std::env::temp_dir().join(format!("lux_gltf21_{}.glb", std::process::id()));
+        std::fs::write(&path, build_v3(&j, &bin)).unwrap();
+        let mut scene = load_gltf(&path).expect("GLBv3 should load");
+        let _ = std::fs::remove_file(&path);
+
+        // Quantized i8 positions converted by value.
+        let m = &scene.meshes[0];
+        assert_eq!(m.vertices[1].position, [1.0, 0.0, 0.0]);
+        assert_eq!(m.vertices[2].position, [0.0, 1.0, 0.0]);
+        // TEXCOORD_1 without TEXCOORD_0 is used (material references texCoord 1).
+        assert_eq!(m.vertices[1].uv, [1.0, 0.0]);
+        assert_eq!(m.vertices[2].uv, [0.0, 1.0]);
+        // Core emissiveStrength mapped.
+        assert_eq!(scene.materials[0].emissive_strength, 3.5);
+        // WebP decoded (2x2), not the magenta placeholder.
+        let img = scene.materials[0].base_color_image.as_ref().expect("webp texture");
+        assert_eq!((img.width, img.height), (2, 2));
+        // Node 0 hidden -> only node 1 draws.
+        assert!(!scene.nodes[0].visible && scene.nodes[1].visible);
+        assert_eq!(flatten_scene(&mut scene).len(), 1);
     }
 }
