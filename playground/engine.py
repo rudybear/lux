@@ -244,7 +244,7 @@ def _transform_vertices(vertex_data: bytes, vertex_stride: int, num_vertices: in
 
 
 def _load_gltf_scene(path: str, camera_elevation: float = 5.0) -> SceneData:
-    from gltf_loader import load_gltf, flatten_scene
+    from gltf_loader import load_gltf, flatten_scene, mesh_vertex_data_for_material
     gltf_scene = load_gltf(Path(path))
     draw_items = flatten_scene(gltf_scene)
 
@@ -253,8 +253,10 @@ def _load_gltf_scene(path: str, camera_elevation: float = 5.0) -> SceneData:
     # Use draw_items to apply per-node world transforms to vertices
     for item in draw_items:
         mesh = gltf_scene.meshes[item.mesh_index]
+        mat_for_uv = (gltf_scene.materials[mesh.material_index]
+                      if 0 <= mesh.material_index < len(gltf_scene.materials) else None)
         vdata = _transform_vertices(
-            mesh.vertex_data, getattr(mesh, 'vertex_stride', 32),
+            mesh_vertex_data_for_material(mesh, mat_for_uv), getattr(mesh, 'vertex_stride', 32),
             mesh.num_vertices, item.world_transform,
         )
         # Detect negative-determinant transforms (reflections/axis swaps)

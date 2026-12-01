@@ -9,8 +9,11 @@ Dependencies:
 
 from __future__ import annotations
 
+import base64
+import json
 import math
 import struct
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -33,6 +36,9 @@ class GltfMesh:
     material_index: int = 0
     has_tangents: bool = False
     vertex_stride: int = 32  # 32 = pos+normal+uv, 48 = pos+normal+uv+tangent
+    # All TEXCOORD_n sets present on the primitive: {n: float32 (N,2)}.
+    # vertex_data always carries set 0 (zeros if TEXCOORD_0 is absent; gaps are legal in 2.1).
+    texcoord_sets: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -52,6 +58,8 @@ class GltfMaterial:
     alpha_cutoff: float = 0.5
     double_sided: bool = False
     extensions: dict = field(default_factory=dict)  # KHR_materials_* extension data
+    # texCoord set per texture slot ("base_color", "normal", ...), default 0.
+    tex_coords: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -66,6 +74,8 @@ class GltfNode:
     light_index: int = -1
     children: list[int] = field(default_factory=list)
     parent: int = -1
+    visible: bool = True           # node's own visibility (core 2.1 `visible` AND KHR_node_visibility)
+    effective_visible: bool = True # own && all ancestors (computed by flatten_scene)
 
 
 @dataclass
@@ -104,6 +114,13 @@ class GltfScene:
     cameras: list[GltfCamera] = field(default_factory=list)
     lights: list[GltfLight] = field(default_factory=list)
     root_nodes: list[int] = field(default_factory=list)
+    # glTF mesh index -> indices into `meshes` (one GltfMesh per primitive)
+    mesh_primitives: list = field(default_factory=list)
+    min_version: Optional[str] = None
+    # Parsed animation channels targeting node `visible` (STEP): list of
+    # {"node": int, "times": ndarray, "values": ndarray(bool)}. Parsed only; the
+    # playground has no animation playback.
+    visibility_animations: list = field(default_factory=list)
 
 
 @dataclass
@@ -122,25 +139,34 @@ def flatten_scene(scene: GltfScene) -> list[DrawItem]:
     """Traverse the scene graph and produce a flat draw list sorted by material."""
     items = []
 
-    def _traverse(node_idx: int, parent_world: np.ndarray):
+    def _traverse(node_idx: int, parent_world: np.ndarray, parent_visible: bool = True):
         node = scene.nodes[node_idx]
         # Row-vector convention: child_world = child_local @ parent_world
         node.world_transform = node.transform @ parent_world
+        node.effective_visible = node.visible and parent_visible
 
-        if node.mesh_index >= 0:
-            mesh = scene.meshes[node.mesh_index]
-            items.append(DrawItem(
-                world_transform=node.world_transform.copy(),
-                mesh_index=node.mesh_index,
-                material_index=mesh.material_index,
-            ))
+        # Hidden subtrees keep their transforms (lights/cameras still resolve)
+        # but contribute no draws.
+        if node.mesh_index >= 0 and node.effective_visible:
+            if scene.mesh_primitives and node.mesh_index < len(scene.mesh_primitives):
+                prim_ids = scene.mesh_primitives[node.mesh_index]
+            else:
+                prim_ids = [node.mesh_index]
+            for mi in prim_ids:
+                if not (0 <= mi < len(scene.meshes)):
+                    continue
+                items.append(DrawItem(
+                    world_transform=node.world_transform.copy(),
+                    mesh_index=mi,
+                    material_index=scene.meshes[mi].material_index,
+                ))
 
         for child_idx in node.children:
-            _traverse(child_idx, node.world_transform)
+            _traverse(child_idx, node.world_transform, node.effective_visible)
 
     identity = np.eye(4, dtype=np.float32)
     for root_idx in scene.root_nodes:
-        _traverse(root_idx, identity)
+        _traverse(root_idx, identity, True)
 
     # Sort by material to minimize pipeline switches
     items.sort(key=lambda d: d.material_index)
@@ -154,20 +180,42 @@ def flatten_scene(scene: GltfScene) -> list[DrawItem]:
 def load_gltf(path: Path) -> GltfScene:
     """Load a .glb or .gltf file into a GltfScene.
 
-    Uses pygltflib for parsing. Falls back to a minimal loader if unavailable.
+    The container (.gltf JSON, GLBv2, GLBv3) and buffers are resolved by this
+    module (see parse_glb / resolve_buffers); pygltflib models the JSON.
     """
     try:
         from pygltflib import GLTF2
     except ImportError:
         raise ImportError("pygltflib is required for glTF loading: pip install pygltflib")
 
-    gltf = GLTF2().load(str(path))
-    scene = GltfScene()
+    path = Path(path)
+    raw_bytes = path.read_bytes()
+    chunks = None
+    glb_version = 0
+    if raw_bytes[:4] == b"glTF":
+        raw, chunks, glb_version = parse_glb(raw_bytes)
+    else:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    buffers = resolve_buffers(raw, chunks, glb_version, path.parent)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        gltf = GLTF2.from_dict(raw)
+    gltf._lux_raw = raw
+    gltf._lux_buffers = buffers
+
+    min_version = (raw.get("asset") or {}).get("minVersion")
+    gated = version_at_least(min_version, (2, 1))
+    gltf._lux_gated = gated
+    raw_materials = raw.get("materials") or []
+    scene = GltfScene(min_version=min_version)
 
     # --- Load materials ---
     if gltf.materials:
-        for mat in gltf.materials:
+        for mi, mat in enumerate(gltf.materials):
+            rmat = raw_materials[mi] if mi < len(raw_materials) else {}
             gmat = GltfMaterial(name=mat.name or "unnamed")
+            gmat.tex_coords = _material_tex_coords(rmat)
             pbr = mat.pbrMetallicRoughness
             if pbr:
                 bc = pbr.baseColorFactor or [1, 1, 1, 1]
@@ -179,6 +227,12 @@ def load_gltf(path: Path) -> GltfScene:
             gmat.alpha_mode = mat.alphaMode or "OPAQUE"
             gmat.alpha_cutoff = mat.alphaCutoff if mat.alphaCutoff is not None else 0.5
             gmat.double_sided = mat.doubleSided or False
+            # Core 2.1 emissiveStrength (same internal state as the KHR extension)
+            if gated and isinstance(rmat.get("emissiveStrength"), (int, float)) \
+                    and not isinstance(rmat.get("emissiveStrength"), bool):
+                gmat.extensions['emissive_strength'] = {
+                    'emissiveStrength': float(rmat["emissiveStrength"]),
+                }
             # Load texture images
             if pbr and pbr.baseColorTexture:
                 gmat.base_color_texture = _load_texture_image(gltf, pbr.baseColorTexture.index)
@@ -248,9 +302,10 @@ def load_gltf(path: Path) -> GltfScene:
 
                 if 'KHR_materials_emissive_strength' in ext:
                     es = ext['KHR_materials_emissive_strength']
-                    gmat.extensions['emissive_strength'] = {
-                        'emissiveStrength': es.get('emissiveStrength', 1.0) if isinstance(es, dict) else getattr(es, 'emissiveStrength', 1.0),
-                    }
+                    if 'emissive_strength' not in gmat.extensions:  # core 2.1 form wins
+                        gmat.extensions['emissive_strength'] = {
+                            'emissiveStrength': es.get('emissiveStrength', 1.0) if isinstance(es, dict) else getattr(es, 'emissiveStrength', 1.0),
+                        }
 
                 if 'KHR_materials_unlit' in ext:
                     gmat.extensions['unlit'] = {}
@@ -260,13 +315,20 @@ def load_gltf(path: Path) -> GltfScene:
 
     # --- Load meshes ---
     if gltf.meshes:
-        for mesh in gltf.meshes:
-            for prim in mesh.primitives:
-                gmesh = _load_primitive(gltf, prim, mesh.name or "unnamed")
+        raw_meshes = raw.get("meshes") or []
+        for mi, mesh in enumerate(gltf.meshes):
+            ids = []
+            raw_prims = (raw_meshes[mi].get("primitives") or []) if mi < len(raw_meshes) else []
+            for pi, prim in enumerate(mesh.primitives):
+                gmesh = _load_primitive(gltf, prim, raw_prims[pi] if pi < len(raw_prims) else {},
+                                        mesh.name or "unnamed")
+                ids.append(len(scene.meshes))
                 scene.meshes.append(gmesh)
+            scene.mesh_primitives.append(ids)
 
     # --- Load nodes ---
     if gltf.nodes:
+        raw_nodes = raw.get("nodes") or []
         for i, node in enumerate(gltf.nodes):
             transform = _node_transform(node)
             gnode = GltfNode(
@@ -276,6 +338,7 @@ def load_gltf(path: Path) -> GltfScene:
                 mesh_index=node.mesh if node.mesh is not None else -1,
                 camera_index=node.camera if node.camera is not None else -1,
                 children=list(node.children) if node.children else [],
+                visible=_node_visible(raw_nodes[i] if i < len(raw_nodes) else {}, gated),
             )
             # Check for light extension on node
             if hasattr(node, 'extensions') and node.extensions:
@@ -301,6 +364,8 @@ def load_gltf(path: Path) -> GltfScene:
         scene.root_nodes = [
             i for i, n in enumerate(scene.nodes) if n.parent == -1
         ]
+
+    scene.visibility_animations = _parse_visibility_animations(gltf, raw, gated)
 
     # --- Load cameras ---
     if gltf.cameras:
@@ -379,8 +444,17 @@ def _quat_to_mat4(q) -> np.ndarray:
     return m
 
 
+_PLACEHOLDER_RGBA = np.tile(np.array([255, 0, 255, 255], dtype=np.uint8), (4, 4, 1))
+
+
 def _load_texture_image(gltf, texture_index: int) -> Optional[np.ndarray]:
-    """Load a texture image from glTF as RGBA uint8 numpy array."""
+    """Load a texture image from glTF as RGBA uint8 numpy array.
+
+    Handles PNG/JPEG and, via Pillow, WebP (both with EXT_texture_webp and, for
+    minVersion >= 2.1, as a plain `texture.source`). If the image cannot be
+    decoded (e.g. Pillow built without WebP) a warning is emitted and a 4x4
+    magenta placeholder is returned.
+    """
     try:
         from PIL import Image as PILImage
         import io
@@ -393,62 +467,80 @@ def _load_texture_image(gltf, texture_index: int) -> Optional[np.ndarray]:
         return None
 
     tex = gltf.textures[texture_index]
-    if tex.source is None or tex.source < 0:
+    source = tex.source
+    # EXT_texture_webp: extension source preferred when present
+    raw_tex = ((getattr(gltf, "_lux_raw", {}) or {}).get("textures") or [])
+    if texture_index < len(raw_tex):
+        webp = (raw_tex[texture_index].get("extensions") or {}).get("EXT_texture_webp")
+        if isinstance(webp, dict) and isinstance(webp.get("source"), int):
+            source = webp["source"]
+    if source is None or source < 0:
         return None
-    if tex.source >= len(gltf.images):
+    if source >= len(gltf.images):
         return None
 
-    img_info = gltf.images[tex.source]
-    data = gltf.binary_blob()
-    if data is None:
-        return None
-
-    # Image from bufferView (embedded in GLB)
+    img_info = gltf.images[source]
+    img_bytes = None
     if img_info.bufferView is not None:
         bv = gltf.bufferViews[img_info.bufferView]
-        offset = bv.byteOffset or 0
-        length = bv.byteLength
-        img_bytes = data[offset:offset + length]
-        try:
-            img = PILImage.open(io.BytesIO(img_bytes))
-            img = img.convert("RGBA")
-            return np.array(img, dtype=np.uint8)
-        except Exception:
+        data = _buffer_bytes(gltf, bv.buffer)
+        if data is None:
             return None
+        offset = bv.byteOffset or 0
+        img_bytes = bytes(data[offset:offset + bv.byteLength])
+    elif img_info.uri and img_info.uri.startswith("data:"):
+        img_bytes = _decode_data_uri(img_info.uri)
+    if img_bytes is None:
+        return None
 
-    return None
+    try:
+        img = PILImage.open(io.BytesIO(img_bytes))
+        img = img.convert("RGBA")
+        return np.array(img, dtype=np.uint8)
+    except Exception as exc:
+        is_webp = img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP"
+        if is_webp:
+            warnings.warn(
+                f"WebP image {source} could not be decoded ({exc}); Pillow needs WebP "
+                "support. Using a magenta placeholder.")
+            return _PLACEHOLDER_RGBA.copy()
+        return None
 
 
-def _load_primitive(gltf, prim, mesh_name: str) -> GltfMesh:
-    """Load a single mesh primitive, producing interleaved vertex data."""
-    from pygltflib import GLTF2
-    import pygltflib
+def _load_primitive(gltf, prim, raw_prim: dict, mesh_name: str) -> GltfMesh:
+    """Load a single mesh primitive, producing interleaved vertex data.
 
-    positions = _read_accessor(gltf, prim.attributes.POSITION) if prim.attributes.POSITION is not None else None
-    normals = _read_accessor(gltf, prim.attributes.NORMAL) if hasattr(prim.attributes, 'NORMAL') and prim.attributes.NORMAL is not None else None
-    texcoords = _read_accessor(gltf, prim.attributes.TEXCOORD_0) if hasattr(prim.attributes, 'TEXCOORD_0') and prim.attributes.TEXCOORD_0 is not None else None
-    tangents = _read_accessor(gltf, prim.attributes.TANGENT) if hasattr(prim.attributes, 'TANGENT') and prim.attributes.TANGENT is not None else None
-
-    if positions is None:
+    Quantized (int8/uint8/int16/uint16, normalized or not) POSITION / NORMAL /
+    TANGENT / TEXCOORD_n are converted to float32. TEXCOORD_n gaps are legal:
+    vertex_data carries set 0 (zeros when absent) and all present sets are kept in
+    `texcoord_sets`.
+    """
+    attrs = _prim_attributes(raw_prim)
+    if attrs.get("POSITION") is None:
         return GltfMesh(mesh_name, b"", b"", 0, 0)
 
-    num_vertices = len(positions) // 3
+    pos = _read_accessor_array(gltf, attrs["POSITION"])[:, :3]
+    n = len(pos)
+    normals = _read_accessor_array(gltf, attrs["NORMAL"])[:, :3] if attrs.get("NORMAL") is not None else None
+    tangents = _read_accessor_array(gltf, attrs["TANGENT"])[:, :4] if attrs.get("TANGENT") is not None else None
+
+    texcoord_sets = {}
+    for name, idx in attrs.items():
+        if name.startswith("TEXCOORD_") and name[9:].isdigit() and idx is not None:
+            texcoord_sets[int(name[9:])] = _read_accessor_array(gltf, idx)[:, :2]
 
     has_tangents = tangents is not None
-    floats_per_vertex = 12 if has_tangents else 8  # pos(3)+normal(3)+uv(2)+tangent(4) or pos(3)+normal(3)+uv(2)
+    cols = 12 if has_tangents else 8
     vertex_stride = 48 if has_tangents else 32
 
-    vertices = []
-    for i in range(num_vertices):
-        px, py, pz = positions[i*3], positions[i*3+1], positions[i*3+2]
-        nx, ny, nz = (normals[i*3], normals[i*3+1], normals[i*3+2]) if normals else (0, 1, 0)
-        u, v = (texcoords[i*2], texcoords[i*2+1]) if texcoords else (0, 0)
-        vertices.extend([px, py, pz, nx, ny, nz, u, v])
-        if has_tangents:
-            tx, ty, tz, tw = tangents[i*4], tangents[i*4+1], tangents[i*4+2], tangents[i*4+3]
-            vertices.extend([tx, ty, tz, tw])
-
-    vertex_data = struct.pack(f"{len(vertices)}f", *vertices)
+    vb = np.zeros((n, cols), dtype=np.float32)
+    vb[:, 0:3] = pos
+    vb[:, 3:6] = normals if normals is not None else np.array([0, 1, 0], dtype=np.float32)
+    if 0 in texcoord_sets:
+        vb[:, 6:8] = texcoord_sets[0]
+    if has_tangents:
+        vb[:, 8:12] = tangents
+    vertex_data = vb.tobytes()
 
     # Load indices
     if prim.indices is not None:
@@ -456,10 +548,8 @@ def _load_primitive(gltf, prim, mesh_name: str) -> GltfMesh:
         index_data = struct.pack(f"{len(indices)}I", *indices)
         num_indices = len(indices)
     else:
-        # No indices — generate sequential
-        indices = list(range(num_vertices))
-        index_data = struct.pack(f"{num_vertices}I", *indices)
-        num_indices = num_vertices
+        index_data = np.arange(n, dtype=np.uint32).tobytes()
+        num_indices = n
 
     material_index = prim.material if prim.material is not None else 0
 
@@ -467,79 +557,95 @@ def _load_primitive(gltf, prim, mesh_name: str) -> GltfMesh:
         name=mesh_name,
         vertex_data=vertex_data,
         index_data=index_data,
-        num_vertices=num_vertices,
+        num_vertices=n,
         num_indices=num_indices,
         material_index=material_index,
         has_tangents=has_tangents,
         vertex_stride=vertex_stride,
+        texcoord_sets=texcoord_sets,
     )
 
 
-def _read_accessor(gltf, accessor_index: int) -> list[float]:
-    """Read a float accessor from the glTF binary data."""
-    accessor = gltf.accessors[accessor_index]
-    buffer_view = gltf.bufferViews[accessor.bufferView]
-    buffer = gltf.buffers[buffer_view.buffer]
+def mesh_vertex_data_for_material(mesh: GltfMesh, material: Optional[GltfMaterial]) -> bytes:
+    """Vertex data whose UV slot holds the set the material samples.
 
-    # Get binary data
-    data = gltf.binary_blob()
+    The interleaved layout has a single UV slot (set 0). When every textured slot of
+    the material uses the same non-zero set N and the primitive has TEXCOORD_N, that
+    set is swapped into the UV slot so `texCoord: 1` materials still sample set 1
+    even when TEXCOORD_0 is absent. Otherwise vertex_data is returned unchanged.
+    """
+    if material is None or not mesh.texcoord_sets or not material.tex_coords:
+        return mesh.vertex_data
+    sets = set(material.tex_coords.values())
+    if len(sets) != 1:
+        return mesh.vertex_data
+    want = next(iter(sets))
+    if want == 0 or want not in mesh.texcoord_sets:
+        return mesh.vertex_data
+    arr = np.frombuffer(mesh.vertex_data, dtype=np.float32).reshape(
+        mesh.num_vertices, mesh.vertex_stride // 4).copy()
+    arr[:, 6:8] = mesh.texcoord_sets[want]
+    return arr.tobytes()
+
+
+_COMPONENT_DTYPES = {
+    5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16,
+    5125: np.uint32, 5126: np.float32,
+}
+
+
+def _read_accessor_array(gltf, accessor_index: int) -> np.ndarray:
+    """Read an accessor as float32 (count, components).
+
+    Non-normalized integers convert by value; normalized integers use the glTF
+    formulas (signed: max(c / max, -1), unsigned: c / max). Sparse accessors and
+    missing bufferViews yield zeros (+ sparse overrides are not applied).
+    """
+    acc = gltf.accessors[accessor_index]
+    ncomp = _component_count(acc.type)
+    dtype = np.dtype(_COMPONENT_DTYPES.get(acc.componentType, np.float32)).newbyteorder("<")
+    if acc.bufferView is None:
+        return np.zeros((acc.count, ncomp), dtype=np.float32)
+    bv = gltf.bufferViews[acc.bufferView]
+    data = _buffer_bytes(gltf, bv.buffer)
     if data is None:
-        return []
-
-    offset = (buffer_view.byteOffset or 0) + (accessor.byteOffset or 0)
-    component_count = _component_count(accessor.type)
-    element_size = component_count * 4  # 4 bytes per float32
-    byte_stride = getattr(buffer_view, 'byteStride', None) or 0
-
-    if byte_stride == 0 or byte_stride == element_size:
-        # Contiguous: fast path
-        total_components = accessor.count * component_count
-        values = struct.unpack_from(f"<{total_components}f", data, offset)
-        return list(values)
+        return np.zeros((acc.count, ncomp), dtype=np.float32)
+    offset = (bv.byteOffset or 0) + (acc.byteOffset or 0)
+    esize = dtype.itemsize
+    elem_bytes = esize * ncomp
+    stride = getattr(bv, "byteStride", None) or elem_bytes
+    if stride == elem_bytes:
+        flat = np.frombuffer(data, dtype=dtype, count=acc.count * ncomp, offset=offset)
+        arr = flat.reshape(acc.count, ncomp)
     else:
-        # Interleaved: read element-by-element with stride stepping
-        values = []
-        for i in range(accessor.count):
-            elem_offset = offset + i * byte_stride
-            elem = struct.unpack_from(f"<{component_count}f", data, elem_offset)
-            values.extend(elem)
-        return values
+        arr = np.empty((acc.count, ncomp), dtype=dtype)
+        for i in range(acc.count):
+            arr[i] = np.frombuffer(data, dtype=dtype, count=ncomp, offset=offset + i * stride)
+    arr = arr.astype(np.float32 if dtype.kind == "f" else np.float64)
+    if dtype.kind != "f" and acc.normalized:
+        if dtype.kind == "i":
+            arr = np.maximum(arr / float(np.iinfo(dtype).max), -1.0)
+        else:
+            arr = arr / float(np.iinfo(dtype).max)
+    return arr.astype(np.float32)
 
 
 def _read_accessor_int(gltf, accessor_index: int) -> list[int]:
     """Read an integer accessor (indices) from the glTF binary data."""
-    accessor = gltf.accessors[accessor_index]
-    buffer_view = gltf.bufferViews[accessor.bufferView]
-
-    data = gltf.binary_blob()
+    acc = gltf.accessors[accessor_index]
+    if acc.bufferView is None:
+        return [0] * acc.count
+    bv = gltf.bufferViews[acc.bufferView]
+    data = _buffer_bytes(gltf, bv.buffer)
     if data is None:
         return []
-
-    offset = (buffer_view.byteOffset or 0) + (accessor.byteOffset or 0)
-
-    # Component type: 5121=UNSIGNED_BYTE, 5123=UNSIGNED_SHORT, 5125=UNSIGNED_INT
-    if accessor.componentType == 5121:
-        elem_fmt, elem_size = "B", 1
-    elif accessor.componentType == 5123:
-        elem_fmt, elem_size = "H", 2
-    else:
-        elem_fmt, elem_size = "I", 4
-
-    byte_stride = getattr(buffer_view, 'byteStride', None) or 0
-
-    if byte_stride == 0 or byte_stride == elem_size:
-        # Contiguous: fast path
-        fmt = f"<{accessor.count}{elem_fmt}"
-        values = struct.unpack_from(fmt, data, offset)
-        return list(values)
-    else:
-        # Strided: read element-by-element
-        values = []
-        for i in range(accessor.count):
-            elem_offset = offset + i * byte_stride
-            val = struct.unpack_from(f"<{elem_fmt}", data, elem_offset)
-            values.extend(val)
-        return values
+    dtype = np.dtype(_COMPONENT_DTYPES.get(acc.componentType, np.uint32)).newbyteorder("<")
+    offset = (bv.byteOffset or 0) + (acc.byteOffset or 0)
+    stride = getattr(bv, "byteStride", None) or dtype.itemsize
+    if stride == dtype.itemsize:
+        return np.frombuffer(data, dtype=dtype, count=acc.count, offset=offset).astype(np.uint32).tolist()
+    return [int(np.frombuffer(data, dtype=dtype, count=1, offset=offset + i * stride)[0])
+            for i in range(acc.count)]
 
 
 def _component_count(accessor_type: str) -> int:
@@ -548,3 +654,225 @@ def _component_count(accessor_type: str) -> int:
         "SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4,
         "MAT2": 4, "MAT3": 9, "MAT4": 16,
     }.get(accessor_type, 1)
+
+
+def _prim_attributes(raw_prim: dict) -> dict:
+    """Attribute name -> accessor index from the raw JSON (pygltflib only models a
+    fixed attribute set and would drop TEXCOORD_2+)."""
+    return {k: v for k, v in (raw_prim.get("attributes") or {}).items() if isinstance(v, int)}
+
+
+# ===========================================================================
+# Containers, versions, buffers
+# ===========================================================================
+
+class GltfLoadError(ValueError):
+    """Raised when a glTF/GLB cannot or must not be loaded."""
+
+
+_CHUNK_JSON = 0x4E4F534A
+_CHUNK_BIN = 0x004E4942
+
+
+def parse_version(v) -> Optional[tuple]:
+    """Parse "major.minor" into (int, int); None if malformed."""
+    if not isinstance(v, str):
+        return None
+    parts = v.strip().split(".")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
+def version_at_least(v, minimum: tuple) -> bool:
+    """True when version string `v` >= `minimum` (numeric: "2.10" > "2.1")."""
+    pv = parse_version(v)
+    return pv is not None and pv >= tuple(minimum)
+
+
+def parse_glb(data: bytes):
+    """Parse GLBv2/GLBv3. Returns (main_json_dict, chunks, glb_version).
+
+    chunks: list of (chunk_type, chunk_encoding, payload_bytes_or_None); payload is
+    None for chunks with an unknown encoding (refused when used). Raises
+    GltfLoadError for malformed files or a main JSON chunk with unknown encoding.
+    """
+    if len(data) < 12 or data[:4] != b"glTF":
+        raise GltfLoadError("not a GLB file (bad magic)")
+    version = struct.unpack_from("<I", data, 4)[0]
+    chunks = []
+    if version == 2:
+        total = struct.unpack_from("<I", data, 8)[0]
+        pos = 12
+        total = min(total, len(data)) if total else len(data)
+        while pos + 8 <= total:
+            clen, ctype = struct.unpack_from("<II", data, pos)
+            pos += 8
+            if pos + clen > len(data):
+                raise GltfLoadError("GLBv2 chunk exceeds file length")
+            chunks.append((ctype, 0, data[pos:pos + clen]))
+            pos += clen
+    elif version == 3:
+        if len(data) < 16:
+            raise GltfLoadError("truncated GLBv3 header")
+        total = struct.unpack_from("<Q", data, 8)[0]
+        if total >> 63:
+            raise GltfLoadError("GLBv3 total length has MSB set")
+        total = min(total, len(data))
+        pos = 16
+        while pos + 16 <= total:
+            ctype, enc, clen = struct.unpack_from("<IIQ", data, pos)
+            if clen >> 63:
+                raise GltfLoadError("GLBv3 chunkLength has MSB set")
+            pos += 16
+            if pos + clen > len(data):
+                raise GltfLoadError("GLBv3 chunk exceeds file length")
+            chunks.append((ctype, enc, data[pos:pos + clen] if enc == 0 else None))
+            pos += clen
+            pos = (pos + 7) & ~7  # next chunk starts 8-byte aligned; padding not in length
+    else:
+        raise GltfLoadError(f"unsupported GLB container version {version}")
+
+    for i, (ctype, enc, payload) in enumerate(chunks):
+        if ctype == _CHUNK_JSON:
+            if payload is None:
+                raise GltfLoadError(
+                    f"main glTF JSON chunk has unknown chunkEncoding 0x{enc:08X}; refusing file")
+            if version == 2 and i != 0:
+                raise GltfLoadError("GLBv2: JSON chunk must be first")
+            try:
+                return json.loads(payload.decode("utf-8").rstrip("\x00 \t\r\n")), chunks, version
+            except ValueError as exc:
+                raise GltfLoadError(f"invalid glTF JSON chunk: {exc}")
+    raise GltfLoadError("GLB has no JSON chunk")
+
+
+def _decode_data_uri(uri: str) -> Optional[bytes]:
+    head, _, payload = uri.partition(",")
+    if ";base64" in head:
+        return base64.b64decode(payload)
+    return None
+
+
+def resolve_buffers(raw: dict, chunks, glb_version: int, base_dir: Path) -> list:
+    """Return one bytes object (or None if unresolvable) per glTF buffer.
+
+    Resolution order per buffer: `chunk` (GLB chunk index, any type), `uri`
+    (data: or relative file), else buffer 0 implicitly uses the BIN chunk at chunk
+    index 1 (GLBv3 requires it to exist; GLBv2 keeps its lenient behaviour).
+    Referencing a chunk with unknown encoding raises GltfLoadError.
+    """
+    out = []
+    for i, b in enumerate(raw.get("buffers") or []):
+        data = None
+        if "chunk" in b and b["chunk"] is not None:
+            if chunks is None:
+                raise GltfLoadError(f"buffer {i} references chunk {b['chunk']} but file is not a GLB")
+            ci = b["chunk"]
+            if not isinstance(ci, int) or not (0 <= ci < len(chunks)):
+                raise GltfLoadError(f"buffer {i} references missing chunk {ci}")
+            _, enc, payload = chunks[ci]
+            if payload is None:
+                raise GltfLoadError(
+                    f"buffer {i} references chunk {ci} with unknown chunkEncoding 0x{enc:08X}; refusing")
+            data = payload
+        elif b.get("uri") is not None:
+            uri = b["uri"]
+            if uri.startswith("data:"):
+                data = _decode_data_uri(uri)
+            else:
+                from urllib.parse import unquote
+                f = Path(base_dir) / unquote(uri)
+                data = f.read_bytes() if f.exists() else None
+                if data is None:
+                    warnings.warn(f"external buffer not found: {f}")
+        elif i == 0 and chunks is not None:
+            if glb_version == 3:
+                if len(chunks) < 2 or chunks[1][0] != _CHUNK_BIN:
+                    raise GltfLoadError("buffer 0 has no chunk/uri but chunk 1 is not a BIN chunk")
+                if chunks[1][2] is None:
+                    raise GltfLoadError("implicit BIN chunk has unknown chunkEncoding; refusing")
+                data = chunks[1][2]
+            else:
+                for ctype, _, payload in chunks[1:]:
+                    if ctype == _CHUNK_BIN:
+                        data = payload
+                        break
+        out.append(data)
+    return out
+
+
+def _buffer_bytes(gltf, buffer_index: int) -> Optional[bytes]:
+    bufs = getattr(gltf, "_lux_buffers", None) or []
+    if buffer_index is None or not (0 <= buffer_index < len(bufs)):
+        return None
+    return bufs[buffer_index]
+
+
+# ===========================================================================
+# 2.1 properties: visibility, texCoord sets, animation
+# ===========================================================================
+
+_TEXINFO_SLOTS = {
+    "base_color": ("pbrMetallicRoughness", "baseColorTexture"),
+    "metallic_roughness": ("pbrMetallicRoughness", "metallicRoughnessTexture"),
+    "normal": (None, "normalTexture"),
+    "occlusion": (None, "occlusionTexture"),
+    "emissive": (None, "emissiveTexture"),
+}
+
+
+def _material_tex_coords(rmat: dict) -> dict:
+    """{slot: texCoord set} for textures the material references (default set 0)."""
+    out = {}
+    for slot, (parent, key) in _TEXINFO_SLOTS.items():
+        holder = rmat.get(parent) if parent else rmat
+        info = (holder or {}).get(key) if isinstance(holder, dict) else None
+        if isinstance(info, dict):
+            tc = info.get("texCoord", 0)
+            out[slot] = tc if isinstance(tc, int) else 0
+    return out
+
+
+def _node_visible(rnode: dict, gated: bool) -> bool:
+    """Own visibility: core `visible` (only when minVersion >= 2.1) AND KHR_node_visibility."""
+    vis = True
+    if gated and isinstance(rnode.get("visible"), bool):
+        vis = rnode["visible"]
+    ext = (rnode.get("extensions") or {}).get("KHR_node_visibility")
+    if isinstance(ext, dict) and isinstance(ext.get("visible"), bool):
+        vis = vis and ext["visible"]
+    return vis
+
+
+def _parse_visibility_animations(gltf, raw: dict, gated: bool) -> list:
+    """Parse animation channels targeting `visible` (core, gated) or
+    KHR_animation_pointer `/nodes/N/(extensions/KHR_node_visibility/)visible`.
+    STEP only; uint8 SCALAR output, nonzero = true. Not played back by the playground."""
+    out = []
+    for anim in raw.get("animations") or []:
+        samplers = anim.get("samplers") or []
+        for ch in anim.get("channels") or []:
+            tgt = ch.get("target") or {}
+            node = tgt.get("node")
+            path = tgt.get("path")
+            if path == "pointer":
+                ptr = ((tgt.get("extensions") or {}).get("KHR_animation_pointer") or {}).get("pointer", "")
+                parts = ptr.strip("/").split("/")
+                if len(parts) >= 3 and parts[0] == "nodes" and parts[-1] == "visible" and parts[1].isdigit():
+                    node = int(parts[1])
+                else:
+                    continue
+            elif not (gated and path == "visible"):
+                continue
+            si = ch.get("sampler")
+            if node is None or not isinstance(si, int) or si >= len(samplers):
+                continue
+            smp = samplers[si]
+            if smp.get("interpolation", "LINEAR") != "STEP":
+                warnings.warn("visible animation sampler must use STEP; channel ignored")
+                continue
+            times = _read_accessor_array(gltf, smp["input"]).reshape(-1)
+            vals = _read_accessor_array(gltf, smp["output"]).reshape(-1) != 0
+            out.append({"node": node, "times": times, "values": vals})
+    return out
