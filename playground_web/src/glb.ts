@@ -225,6 +225,24 @@ export function computeEffectiveVisibility(gltf: Record<string, any>): boolean[]
   return vis;
 }
 
+/**
+ * Per-light-index visibility for KHR_lights_punctual: a light is suppressed when it is
+ * referenced by at least one node and every referencing node is effectively invisible.
+ * Lights referenced by no node are kept (existing behaviour: lights are global here).
+ */
+export function computeLightVisibility(gltf: Record<string, any>, nodeVisible: boolean[]): boolean[] {
+  const count = (gltf.extensions?.KHR_lights_punctual?.lights ?? []).length as number;
+  const referenced = new Array<boolean>(count).fill(false);
+  const anyVisible = new Array<boolean>(count).fill(false);
+  ((gltf.nodes ?? []) as Array<Record<string, any>>).forEach((n, ni) => {
+    const li = n.extensions?.KHR_lights_punctual?.light;
+    if (typeof li !== 'number' || li < 0 || li >= count) return;
+    referenced[li] = true;
+    if (nodeVisible[ni] !== false) anyVisible[li] = true;
+  });
+  return referenced.map((r, i) => !r || anyVisible[i]);
+}
+
 /** Emissive strength: KHR_materials_emissive_strength, or core `emissiveStrength` when gated in. */
 export function materialEmissiveStrength(gltf: Record<string, any>, mat: Record<string, any>): number {
   const ext = mat.extensions?.KHR_materials_emissive_strength;

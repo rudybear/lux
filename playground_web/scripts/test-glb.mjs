@@ -142,4 +142,21 @@ t('WebP texture source resolution (no extension gating)', () => {
   assert.equal(G.textureSource({ source: 1 }), 1);
   assert.equal(G.textureSource({ extensions: { EXT_other: { source: 4 } } }), 4);
 });
+t('lights on invisible nodes suppressed', () => {
+  const gltf = {
+    asset: { version: '2.0', minVersion: '2.1' }, scene: 0, scenes: [{ nodes: [0, 3] }],
+    extensions: { KHR_lights_punctual: { lights: [{ type: 'point' }, { type: 'point' }, { type: 'point' }, { type: 'point' }] } },
+    nodes: [
+      { visible: false, children: [1], extensions: { KHR_lights_punctual: { light: 0 } } },
+      { extensions: { KHR_lights_punctual: { light: 1 } } },
+      { extensions: { KHR_lights_punctual: { light: 3 } } },
+      { extensions: { KHR_node_visibility: { visible: true }, KHR_lights_punctual: { light: 3 } } },
+    ],
+  };
+  const nv = G.computeEffectiveVisibility(gltf);
+  // light 0 own-hidden, light 1 hidden by ancestor, light 2 unreferenced (kept), light 3 has a visible node
+  assert.deepEqual(G.computeLightVisibility(gltf, nv), [false, false, true, true]);
+  gltf.asset.minVersion = '2.0'; // core `visible` not gated
+  assert.deepEqual(G.computeLightVisibility(gltf, G.computeEffectiveVisibility(gltf)), [true, true, true, true]);
+});
 console.log(`${n} tests passed`);

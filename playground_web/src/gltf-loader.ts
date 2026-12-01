@@ -8,7 +8,7 @@
 import { mat4, quat } from 'gl-matrix';
 import {
   parseGLBContainer, resolveBuffers, bufferViewBytes, readAccessorFloat, readIndices,
-  computeEffectiveVisibility, materialEmissiveStrength, textureSource, pickUVAttribute,
+  computeEffectiveVisibility, computeLightVisibility, materialEmissiveStrength, textureSource, pickUVAttribute,
   TYPE_COUNTS, type GltfCtx,
 } from './glb';
 import type { Scene, Mesh, Material, Light, SceneNode, DrawRange, SplatData } from './scene';
@@ -346,7 +346,10 @@ async function parseGLBScene(
   const extensions = gltf.extensions as Record<string, unknown> | undefined;
   if (extensions?.KHR_lights_punctual) {
     const khrLights = (extensions.KHR_lights_punctual as Record<string, unknown>).lights as Array<Record<string, unknown>>;
-    for (const l of khrLights ?? []) {
+    const lightVisible = computeLightVisibility(gltf, nodeVisible);
+    for (const [li, l] of (khrLights ?? []).entries()) {
+      // Lights on effectively-invisible nodes are not rendered (Visibility section).
+      if (!lightVisible[li]) continue;
       const color = (l.color as number[]) ?? [1, 1, 1];
       lights.push({
         type: (l.type as Light['type']) ?? 'directional',
