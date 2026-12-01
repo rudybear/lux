@@ -13,7 +13,9 @@ Python `playground/gltf_loader.py`, Web `playground_web/src/glb.ts`).
 - Gated on minVersion >= 2.1: core `node.visible`, `material.emissiveStrength`. Extension forms
   (`KHR_node_visibility`, `KHR_materials_emissive_strength`) always apply and map to the same state.
 - Effective visibility = own AND all ancestors (hidden subtree draws skipped; transforms still computed;
-  lights/cameras unaffected). RT instance lists and splats follow the same rule.
+  lights/cameras unaffected). RT instance lists, splats and KHR_lights_punctual lights follow the same rule (a light shared by several nodes
+  stays on if any carrying node is visible; unreferenced lights stay on). Lights follow animated `visible` only in C++
+  `flattenScene`; GPU light buffers are populated at load, so callers must re-run `populateLightsFromGltf`.
 - Quantized int8/uint8/int16/uint16 POSITION/NORMAL/TANGENT/TEXCOORD (normalized or not) converted to float on load.
   Lenient: done regardless of minVersion / KHR_mesh_quantization.
 - TEXCOORD_n/COLOR_n gaps do not crash; the single UV slot uses the set the material's textures reference,
@@ -25,9 +27,9 @@ Python `playground/gltf_loader.py`, Web `playground_web/src/glb.ts`).
 
 ## Per-engine notes
 - C++: pre-pass in front of unmodified cgltf; GLBv3 -> `cgltf_parse` on main JSON + buffers from chunks. Hidden splats get opacity 0 at load.
-- Rust: the `gltf` crate only sees the main JSON; buffers are supplied manually. Lights on hidden nodes not suppressed.
+- Rust: the `gltf` crate only sees the main JSON; buffers are supplied manually. Hidden-node lights are skipped in `populate_lights_from_gltf` (default light still added if none remain).
 - Python: `flatten_scene` now emits all primitives of multi-primitive meshes. `render_harness.py` and
-  `dynamic_splat_gltf.py` keep their own GLBv2-only parsers.
+  `dynamic_splat_gltf.py` now use the shared GLBv2/v3 parser (`read_glb_json_and_buffer0`).
 - Web: accessors read from the referenced buffer with `byteStride`; splats skipped when all owner nodes hidden.
 
 ## Known gaps / out of scope
