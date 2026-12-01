@@ -101,6 +101,9 @@ class GltfLight:
     range: float = 0.0  # 0 = infinite
     inner_cone_angle: float = 0.0  # spot only
     outer_cone_angle: float = math.pi / 4  # spot only
+    # False when every node referencing this light is effectively invisible
+    # (own visibility AND all ancestors). Unreferenced lights stay visible.
+    visible: bool = True
     position: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
     direction: np.ndarray = field(default_factory=lambda: np.array([0, 0, -1], dtype=np.float32))
 
@@ -395,6 +398,20 @@ def load_gltf(path: Path) -> GltfScene:
                 glight.inner_cone_angle = spot.get("innerConeAngle", 0.0)
                 glight.outer_cone_angle = spot.get("outerConeAngle", math.pi / 4)
             scene.lights.append(glight)
+
+    # Lights attached only to effectively-invisible nodes are not rendered
+    # (spec Visibility). Computed once at load; animated `visible` is parse-only here.
+    referenced: dict = {}
+    for i, n in enumerate(scene.nodes):
+        if 0 <= n.light_index < len(scene.lights):
+            eff, j, seen = True, i, set()
+            while j >= 0 and j not in seen:
+                seen.add(j)
+                eff = eff and scene.nodes[j].visible
+                j = scene.nodes[j].parent
+            referenced[n.light_index] = referenced.get(n.light_index, False) or eff
+    for li, any_visible in referenced.items():
+        scene.lights[li].visible = any_visible
 
     return scene
 

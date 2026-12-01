@@ -424,6 +424,9 @@ def _load_gltf_scene(path: str, camera_elevation: float = 5.0) -> SceneData:
             if norm > 1e-6:
                 light.direction /= norm
 
+    # Drop lights attached only to invisible nodes (after index-based assignment above)
+    scene.lights = [l for l, g in zip(scene.lights, gltf_scene.lights) if g.visible]
+
     if not scene.lights:
         scene.lights.append(LightData())
 

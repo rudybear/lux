@@ -448,3 +448,34 @@ def test_undecodable_webp_gives_placeholder_and_warning(tmp_path):
     with pytest.warns(UserWarning, match="WebP"):
         s = load_gltf(write(tmp_path, "w.glb", build_glb3([jchunk(doc), (BIN_T, 0, blob)])))
     assert s.materials[0].base_color_texture.shape == (4, 4, 4)
+
+
+def _light_doc(min_version, nodes, scene_nodes=(0,)):
+    doc = _vis_doc(min_version, nodes)
+    doc["scenes"] = [{"nodes": list(scene_nodes)}]
+    doc["extensions"] = {"KHR_lights_punctual": {"lights": [
+        {"type": "point", "name": "a"}, {"type": "point", "name": "b"}]}}
+    return doc
+
+
+def test_lights_on_hidden_nodes_suppressed(tmp_path):
+    L = lambda i, **kw: {"extensions": {"KHR_lights_punctual": {"light": i}}, **kw}
+    nodes = [
+        {"children": [1, 2], "visible": False},   # hidden parent
+        L(0),                                      # light a: hidden via ancestor
+        L(1),                                      # light b also referenced below
+        {"children": [4]},
+        L(1),                                      # light b visible via visible node
+    ]
+    nodes[0]["children"] = [1]
+    nodes[3] = L(1)
+    nodes = [nodes[0], nodes[1], {"mesh": 0}, nodes[3]]
+    s, _ = _draws(tmp_path, _light_doc("2.1", nodes, (0, 3)))
+    assert [l.visible for l in s.lights] == [False, True]
+    # core `visible` is gated: ignored without minVersion >= 2.1
+    s, _ = _draws(tmp_path, _light_doc(None, nodes, (0, 3)), "b.glb")
+    assert [l.visible for l in s.lights] == [True, True]
+    # KHR_node_visibility always applies
+    k = [{"children": [1], "extensions": {"KHR_node_visibility": {"visible": False}}}, L(0)]
+    s, _ = _draws(tmp_path, _light_doc(None, k), "c.glb")
+    assert [l.visible for l in s.lights] == [False, True]  # b unreferenced stays
