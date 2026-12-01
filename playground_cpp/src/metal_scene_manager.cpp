@@ -520,6 +520,7 @@ void MetalSceneManager::computeAutoCamera(const std::vector<Vertex>& vertices) {
 void MetalSceneManager::populateLightsFromGltf(const GltfScene& gltfScene) {
     m_lights.clear();
     for (const auto& gl : gltfScene.lights) {
+        if (!gl.visible) continue;
         SceneLight sl;
         if (gl.type == "directional") sl.type = SceneLight::Directional;
         else if (gl.type == "point") sl.type = SceneLight::Point;
@@ -534,7 +535,7 @@ void MetalSceneManager::populateLightsFromGltf(const GltfScene& gltfScene) {
         m_lights.push_back(sl);
     }
     // Add a default directional light if scene has none
-    if (m_lights.empty()) {
+    if (m_lights.empty() && gltfScene.lights.empty()) {
         SceneLight defaultLight;
         defaultLight.type = SceneLight::Directional;
         defaultLight.direction = glm::normalize(glm::vec3(1.0f, 0.8f, 0.6f));

@@ -139,6 +139,9 @@ struct GltfLight {
     float outerConeAngle = 0.7854f;  // pi/4
     glm::vec3 position{0.0f};
     glm::vec3 direction{0.0f, 0.0f, -1.0f};
+    // false when every node carrying this light is effectively invisible (glTF 2.1 /
+    // KHR_node_visibility); recomputed by flattenScene(). Consumers must skip !visible.
+    bool visible = true;
 };
 
 // ---------------------------------------------------------------------------

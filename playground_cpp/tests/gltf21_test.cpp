@@ -150,6 +150,23 @@ int main() {
     CHECK(drawsFor("2.1", R"("nodes":[{"children":[1]},{"mesh":0}],)") == 1);
     CHECK(drawsFor("", R"("nodes":[{"extensions":{"KHR_node_visibility":{"visible":false}},"children":[1]},{"mesh":0}],)") == 0);
 
+    // ---- lights on invisible nodes ----
+    {
+        const char* L = R"("extensions":{"KHR_lights_punctual":{"lights":[{"type":"point"},{"type":"point"}]}},)";
+        auto lightVis = [&](const std::string& minV, const std::string& nodes) {
+            auto s = load(glb3({{kGlbChunkJson, 0, bytes(tri(minV, R"(,"chunk":1)", nodes + L))}, {kGlbChunkBin, 0, triBin()}}));
+            flattenScene(s);
+            std::string r;
+            for (auto& l : s.lights) r += l.visible ? '1' : '0';
+            return r;
+        };
+        CHECK(lightVis("2.1", R"("nodes":[{"extensions":{"KHR_lights_punctual":{"light":0}}}],)") == "11"); // light 1 unattached: stays visible
+        CHECK(lightVis("2.1", R"("nodes":[{"visible":false,"extensions":{"KHR_lights_punctual":{"light":0}}}],)") == "01");
+        CHECK(lightVis("2.0", R"("nodes":[{"visible":false,"extensions":{"KHR_lights_punctual":{"light":0}}}],)") == "11"); // gated
+        CHECK(lightVis("", R"("nodes":[{"extensions":{"KHR_node_visibility":{"visible":false},"KHR_lights_punctual":{"light":0}}}],)") == "01");
+        // ancestor invisible
+        CHECK(lightVis("2.1", R"("nodes":[{"visible":false,"children":[1]},{"extensions":{"KHR_lights_punctual":{"light":0}}}],)") == "01");
+    }
     // ---- visible animation (STEP, uint8) ----
     {
         std::vector<uint8_t> bin = triBin();            // 42 bytes

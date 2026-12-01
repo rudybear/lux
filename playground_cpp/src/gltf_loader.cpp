@@ -1816,6 +1816,14 @@ void applyVisibilityAnimation(GltfScene& scene, float t) {
 std::vector<DrawItem> flattenScene(GltfScene& scene) {
     std::vector<DrawItem> items;
 
+    // Lights carried by at least one node are visible only if some carrying node is
+    // effectively visible (own && all ancestors); re-derived on every call so animated
+    // `visible` (applyVisibilityAnimation) is followed.
+    std::vector<char> lightHasNode(scene.lights.size(), 0);
+    for (const auto& n : scene.nodes)
+        if (n.lightIndex >= 0 && n.lightIndex < static_cast<int>(scene.lights.size())) lightHasNode[n.lightIndex] = 1;
+    for (size_t i = 0; i < scene.lights.size(); i++) if (lightHasNode[i]) scene.lights[i].visible = false;
+
     std::function<void(int, const glm::mat4&, bool)> traverse =
         [&](int nodeIdx, const glm::mat4& parentWorld, bool parentVisible) {
             auto& node = scene.nodes[nodeIdx];
@@ -1845,6 +1853,7 @@ std::vector<DrawItem> flattenScene(GltfScene& scene) {
             // Extract world-space position and direction for lights attached to this node
             if (node.lightIndex >= 0 && node.lightIndex < static_cast<int>(scene.lights.size())) {
                 auto& light = scene.lights[node.lightIndex];
+                if (visible) light.visible = true;
                 // Extract position from world transform column 3
                 light.position = glm::vec3(node.worldTransform[3]);
                 // Extract forward direction (-Z in local space, transformed)
