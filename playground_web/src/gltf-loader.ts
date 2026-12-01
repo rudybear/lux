@@ -7,9 +7,9 @@
 
 import { mat4, quat } from 'gl-matrix';
 import {
-  parseGLBContainer, resolveBuffers, bufferViewBytes, readAccessorFloat, readIndices,
-  computeEffectiveVisibility, computeLightVisibility, materialEmissiveStrength, textureSource, pickUVAttribute,
-  TYPE_COUNTS, type GltfCtx,
+  loadAsset, collectAssets, instantiateScene, walkInstances, collectBoundingVolumes, readImageBytes,
+  readAccessorFloat, readIndices, computeEffectiveVisibility, computeLightVisibility, materialEmissiveStrength,
+  textureSource, pickUVAttribute, TYPE_COUNTS, type GltfCtx, type LoadedAsset,
 } from './glb';
 import type { Scene, Mesh, Material, Light, SceneNode, DrawRange, SplatData } from './scene';
 
@@ -24,22 +24,14 @@ import type { Scene, Mesh, Material, Light, SceneNode, DrawRange, SplatData } fr
 async function loadTexture(
   device: GPUDevice,
   imageIndex: number,
-  ctx: GltfCtx,
+  asset: LoadedAsset,
 ): Promise<GPUTexture> {
-  const images = (ctx.json.images ?? []) as Array<{ bufferView?: number; mimeType?: string; uri?: string }>;
-  const img = images[imageIndex];
-
   // Any image format the browser can decode via createImageBitmap works (PNG/JPEG/WebP);
   // no extension gating (EXT_texture_webp is not required for WebP).
-  let blob: Blob;
-  if (img.bufferView !== undefined) {
-    const data = bufferViewBytes(ctx, img.bufferView).slice();
-    blob = new Blob([data], { type: img.mimeType ?? 'image/png' });
-  } else if (img.uri?.startsWith('data:')) {
-    blob = await (await fetch(img.uri)).blob();
-  } else {
-    throw new Error('External URI textures not yet supported');
-  }
+  // Sources: bufferView, data URI, relative URI (or alias) resolved against the asset's base.
+  const img = await readImageBytes(asset, imageIndex);
+  if (!img) throw new Error(`Image ${imageIndex} could not be loaded (external URI unavailable)`);
+  const blob = new Blob([img.bytes as BlobPart], { type: img.mimeType ?? 'image/png' });
 
   const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
 
@@ -86,6 +78,15 @@ function nodeTransform(node: Record<string, unknown>): Float32Array {
 // Main loader
 // --------------------------------------------------------------------------
 
+async function browserReadUri(url: string): Promise<Uint8Array | undefined> {
+  try {
+    const r = await fetch(url);
+    return r.ok ? new Uint8Array(await r.arrayBuffer()) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function loadGLB(
   device: GPUDevice,
   url: string,
@@ -93,47 +94,53 @@ export async function loadGLB(
   const response = await fetch(url);
   if (!response.ok) throw new Error(`Failed to load ${url}`);
   const buffer = await response.arrayBuffer();
-  return parseGLBScene(device, buffer);
+  return parseGLBScene(device, buffer, new URL(url, globalThis.location?.href ?? 'http://localhost/').href);
 }
 
+/** `baseUrl` (optional) lets relative buffer/image/external-asset URIs resolve. */
 export async function loadGLBFromBuffer(
   device: GPUDevice,
   buffer: ArrayBuffer,
+  baseUrl?: string,
 ): Promise<Scene> {
-  return parseGLBScene(device, buffer);
+  return parseGLBScene(device, buffer, baseUrl);
 }
 
-async function parseGLBScene(
+interface AssetGpu {
+  materials: Material[];
+  meshes: Mesh[];
+  /** glTF material index per primitive (-1 = none), parallel to meshes[]. */
+  primitiveMaterialIndices: number[];
+  /** glTF mesh index -> range of entries in meshes[]. */
+  ranges: Array<{ start: number; count: number }>;
+  /** Local-space AABB per primitive, parallel to meshes[]. */
+  aabbs: Array<{ min: [number, number, number]; max: [number, number, number] }>;
+  materialBase: number;
+  meshBase: number;
+}
+
+/** Create GPU resources of one asset once; every instance of the asset shares them. */
+async function buildAssetGpu(
   device: GPUDevice,
-  buffer: ArrayBuffer,
-): Promise<Scene> {
-  const container = parseGLBContainer(buffer);
-  const gltf = container.json;
-  const ctx: GltfCtx = { json: gltf, buffers: resolveBuffers(container) };
+  asset: LoadedAsset,
+  defaultSampler: GPUSampler,
+  materialBase: number,
+  meshBase: number,
+): Promise<AssetGpu> {
+  const gltf = asset.json;
+  const ctx: GltfCtx = asset.ctx;
   const accessors = (gltf.accessors ?? []) as Array<{ count: number; type: string }>;
-  const nodeVisible = computeEffectiveVisibility(gltf);
   const gltfMeshes = (gltf.meshes ?? []) as Array<{ primitives: Array<Record<string, unknown>> }>;
   const gltfMaterials = (gltf.materials ?? []) as Array<Record<string, unknown>>;
-  const gltfNodes = (gltf.nodes ?? []) as Array<Record<string, unknown>>;
   const gltfTextures = (gltf.textures ?? []) as Array<Record<string, any>>;
 
-  // Default sampler
-  const defaultSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'repeat',
-    addressModeV: 'repeat',
-  });
-
-  // Load textures
   const textureCache = new Map<number, GPUTexture>();
   async function getTexture(index: number): Promise<GPUTexture> {
     if (textureCache.has(index)) return textureCache.get(index)!;
     const texDef = gltfTextures[index];
     const src = textureSource(texDef);
     if (src !== undefined) {
-      const tex = await loadTexture(device, src, ctx);
+      const tex = await loadTexture(device, src, asset);
       textureCache.set(index, tex);
       return tex;
     }
@@ -230,7 +237,7 @@ async function parseGLBScene(
       sheenRoughnessFactor,
       hasTransmission,
       transmissionFactor,
-      materialIndex: matIdx,
+      materialIndex: materialBase + matIdx,
     });
   }
 
@@ -238,8 +245,7 @@ async function parseGLBScene(
   // Track per-primitive material indices and position data for bounds/draw ranges
   const meshes: Mesh[] = [];
   const primitiveMaterialIndices: number[] = [];  // parallel to meshes[]
-  const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
-  const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const aabbs: Array<{ min: [number, number, number]; max: [number, number, number] }> = [];
 
   for (const gm of gltfMeshes) {
     for (const prim of gm.primitives) {
@@ -254,7 +260,9 @@ async function parseGLBScene(
       const posData = readAccessorFloat(ctx, attrs.POSITION);
       const vertCount = posAccess.count;
 
-      // Update scene bounds from position data
+      // Local AABB of this primitive
+      const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
+      const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
       for (let i = 0; i < vertCount; i++) {
         const x = posData[i * 3 + 0];
         const y = posData[i * 3 + 1];
@@ -325,6 +333,7 @@ async function parseGLBScene(
         device.queue.writeBuffer(indexBuffer, 0, uint32Data.buffer, uint32Data.byteOffset, uint32Data.byteLength);
       }
 
+      aabbs.push({ min: boundsMin, max: boundsMax });
       meshes.push({
         vertexBuffer,
         indexBuffer,
@@ -335,10 +344,59 @@ async function parseGLBScene(
     }
   }
 
-  // Clamp bounds if no geometry was loaded
-  if (boundsMin[0] === Infinity) {
-    boundsMin[0] = boundsMin[1] = boundsMin[2] = 0;
-    boundsMax[0] = boundsMax[1] = boundsMax[2] = 0;
+  const ranges: Array<{ start: number; count: number }> = [];
+  let flatIdx = 0;
+  for (const gm of gltfMeshes) {
+    ranges.push({ start: flatIdx, count: gm.primitives.length });
+    flatIdx += gm.primitives.length;
+  }
+  return { materials, meshes, primitiveMaterialIndices, ranges, aabbs, materialBase, meshBase };
+}
+
+async function parseGLBScene(
+  device: GPUDevice,
+  buffer: ArrayBuffer,
+  baseUrl?: string,
+): Promise<Scene> {
+  // Root asset + (recursively) every external asset nodes reference (glTF 2.1).
+  const rootAsset = await loadAsset(buffer, { base: baseUrl, readUri: browserReadUri, key: baseUrl });
+  const gltf = rootAsset.json;
+  const ctx: GltfCtx = rootAsset.ctx;
+  const accessors = (gltf.accessors ?? []) as Array<{ count: number; type: string }>;
+  const nodeVisible = computeEffectiveVisibility(gltf);
+  const gltfMeshes = (gltf.meshes ?? []) as Array<{ primitives: Array<Record<string, unknown>> }>;
+  const gltfNodes = (gltf.nodes ?? []) as Array<Record<string, unknown>>;
+
+  // Default sampler
+  const defaultSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    addressModeU: 'repeat',
+    addressModeV: 'repeat',
+  });
+
+  // GPU resources: one set per unique asset; meshes/materials are merged into flat scene arrays.
+  const materials: Material[] = [];
+  const meshes: Mesh[] = [];
+  const gpuByAsset = new Map<number, AssetGpu>();
+  for (const asset of collectAssets(rootAsset)) {
+    const g = await buildAssetGpu(device, asset, defaultSampler, materials.length, meshes.length);
+    gpuByAsset.set(asset.id, g);
+    materials.push(...g.materials);
+    meshes.push(...g.meshes);
+  }
+  const rootGpu = gpuByAsset.get(rootAsset.id)!;
+  const primitiveMaterialIndices = rootGpu.primitiveMaterialIndices;
+
+  // Scene bounds: root meshes untransformed (as before); nested instances added below, transformed.
+  const boundsMin: [number, number, number] = [Infinity, Infinity, Infinity];
+  const boundsMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (const bb of rootGpu.aabbs) {
+    for (let k = 0; k < 3; k++) {
+      if (bb.min[k] < boundsMin[k]) boundsMin[k] = bb.min[k];
+      if (bb.max[k] > boundsMax[k]) boundsMax[k] = bb.max[k];
+    }
   }
 
   // Parse lights (KHR_lights_punctual)
@@ -412,55 +470,80 @@ async function parseGLBScene(
   const rootNodeIndices = scenes?.[sceneIdx]?.nodes ?? [];
   const rootNodes = rootNodeIndices.map((i: number) => nodes[i]).filter(Boolean);
 
-  // Compute world transforms and build draw ranges by traversing the scene graph.
-  // Each node with a mesh generates one DrawRange per primitive of that glTF mesh.
+  // Instantiate the node tree (external assets expand into per-node copies of the nested
+  // default scene roots) and build draw ranges. Hidden subtrees keep transforms but draw nothing.
   const drawRanges: DrawRange[] = [];
+  const instRoots = instantiateScene(rootAsset);
+  let externalAssetInstances = 0;
+  walkInstances(instRoots, (inst) => {
+    if (inst.node.externalAsset !== undefined) externalAssetInstances++;
+    const g = gpuByAsset.get(inst.asset.id)!;
+    const nested = inst.nestLevel > 0;
+    const worldF32 = new Float32Array(inst.world);
 
-  function traverseForDrawRanges(
-    nodeIdx: number,
-    parentWorldTransform: Float32Array,
-  ): void {
-    const gn = gltfNodes[nodeIdx];
-    // Effective visibility (own && ancestors): hidden subtrees produce no draws.
-    if (!nodeVisible[nodeIdx]) return;
-    const localTransform = nodeTransform(gn);
-    const worldTransform = mat4.create() as Float32Array;
-    mat4.multiply(worldTransform, parentWorldTransform, localTransform);
-
-    if (gn.mesh !== undefined) {
-      const gltfMeshIdx = gn.mesh as number;
-      const range = meshPrimitiveRanges[gltfMeshIdx];
-      const gm = gltfMeshes[gltfMeshIdx];
-
-      for (let p = 0; p < gm.primitives.length; p++) {
-        const meshEntry = meshes[range.start + p];
-        const primMatIdx = primitiveMaterialIndices[range.start + p];
-
-        drawRanges.push({
-          indexOffset: 0,
-          indexCount: meshEntry.indexCount,
-          vertexOffset: 0,
-          vertexCount: meshEntry.vertexCount,
-          materialIndex: primMatIdx >= 0 ? primMatIdx : 0,
-          worldTransform: new Float32Array(worldTransform),
-          meshIndex: range.start + p,
+    // Lights of nested assets: one per visible instance (root lights are handled above).
+    const lightIdx = (inst.node.extensions as any)?.KHR_lights_punctual?.light;
+    if (nested && typeof lightIdx === 'number' && inst.visible) {
+      const l = (inst.asset.json.extensions?.KHR_lights_punctual?.lights ?? [])[lightIdx];
+      if (l) {
+        const w = inst.world;
+        const color = (l.color as number[]) ?? [1, 1, 1];
+        const dir = [-w[8], -w[9], -w[10]];
+        const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+        lights.push({
+          type: l.type ?? 'directional',
+          color: [color[0], color[1], color[2]],
+          intensity: l.intensity ?? 1.0,
+          position: [w[12], w[13], w[14]],
+          direction: [dir[0] / dl, dir[1] / dl, dir[2] / dl],
+          range: l.range ?? 0,
+          innerCone: l.spot?.innerConeAngle ?? 0,
+          outerCone: l.spot?.outerConeAngle ?? Math.PI / 4,
         });
       }
     }
 
-    // Recurse into children
-    const children = gn.children as number[] | undefined;
-    if (children) {
-      for (const ci of children) {
-        traverseForDrawRanges(ci, worldTransform);
+    if (inst.node.mesh === undefined || !inst.visible) return;
+    const gm = (inst.asset.json.meshes ?? [])[inst.node.mesh as number];
+    const range = g.ranges[inst.node.mesh as number];
+    if (!gm || !range) return;
+    for (let p = 0; p < gm.primitives.length; p++) {
+      const meshEntry = g.meshes[range.start + p];
+      const primMatIdx = g.primitiveMaterialIndices[range.start + p];
+      drawRanges.push({
+        indexOffset: 0,
+        indexCount: meshEntry.indexCount,
+        vertexOffset: 0,
+        vertexCount: meshEntry.vertexCount,
+        // root keeps the historic "no material -> 0"; nested assets use -1 (default material)
+        materialIndex: primMatIdx >= 0 ? g.materialBase + primMatIdx : (nested ? -1 : 0),
+        worldTransform: worldF32,
+        meshIndex: g.meshBase + range.start + p,
+      });
+      if (nested) {
+        const bb = g.aabbs[range.start + p];
+        for (let c = 0; c < 8; c++) {
+          const x = c & 1 ? bb.max[0] : bb.min[0], y = c & 2 ? bb.max[1] : bb.min[1], z = c & 4 ? bb.max[2] : bb.min[2];
+          if (!isFinite(x + y + z)) continue;
+          const wx = inst.world[0] * x + inst.world[4] * y + inst.world[8] * z + inst.world[12];
+          const wy = inst.world[1] * x + inst.world[5] * y + inst.world[9] * z + inst.world[13];
+          const wz = inst.world[2] * x + inst.world[6] * y + inst.world[10] * z + inst.world[14];
+          const w3 = [wx, wy, wz];
+          for (let k = 0; k < 3; k++) { if (w3[k] < boundsMin[k]) boundsMin[k] = w3[k]; if (w3[k] > boundsMax[k]) boundsMax[k] = w3[k]; }
+        }
       }
     }
+  });
+
+  // Clamp bounds if no geometry was loaded
+  if (boundsMin[0] === Infinity) {
+    boundsMin[0] = boundsMin[1] = boundsMin[2] = 0;
+    boundsMax[0] = boundsMax[1] = boundsMax[2] = 0;
   }
 
-  const identityMat = mat4.create() as Float32Array;
-  for (const ri of rootNodeIndices) {
-    traverseForDrawRanges(ri, identityMat);
-  }
+  // Bounding volumes (box/sphere, node world * volume TRS) with conservative world AABBs.
+  // No frustum culling exists in this renderer; they are exposed for tools/overlay.
+  const boundingVolumes = collectBoundingVolumes(instRoots);
 
   // Compute totals
   let totalVertices = 0;
@@ -673,5 +756,9 @@ async function parseGLBScene(
     totalVertices,
     totalTriangles,
     splatData,
+    shapes: (gltf.shapes ?? []) as Array<Record<string, any>>,
+    boundingVolumes,
+    uniqueIds: rootAsset.uniqueIds,
+    externalAssetInstances,
   };
 }

@@ -2,6 +2,8 @@
  * Scene data structures for meshes, materials, and lights.
  */
 
+import type { BoundingVolumeInstance } from './glb';
+
 export interface Mesh {
   vertexBuffer: GPUBuffer;
   indexBuffer: GPUBuffer | null;
@@ -90,6 +92,14 @@ export interface SplatData {
 }
 
 export interface Scene {
+  /** glTF 2.1 top-level `shapes` (raw JSON) of the root asset. */
+  shapes: Array<Record<string, any>>;
+  /** glTF 2.1 node bounding volumes (box/sphere), one per instance, with conservative world AABBs. */
+  boundingVolumes: BoundingVolumeInstance[];
+  /** glTF 2.1 uniqueIds of the root asset: uid -> JSON pointer + resolved JSON element. */
+  uniqueIds: Map<string, { pointer: string; object: any }>;
+  /** Number of nodes that instantiated an external asset (all nesting levels). */
+  externalAssetInstances: number;
   nodes: SceneNode[];
   meshes: Mesh[];
   materials: Material[];

@@ -13,6 +13,7 @@ import type { GPUContext } from './gpu-context';
 import { createDepthTexture } from './gpu-context';
 import { OrbitCamera } from './camera';
 import type { ReflectedPipeline } from './reflected-pipeline';
+import type { BoundsOverlay } from './bounds-overlay';
 
 /** A single draw call within the render state. */
 export interface DrawCall {
@@ -72,6 +73,8 @@ export class RenderEngine {
   private _width: number;
   private _height: number;
   private _renderState: RenderState | null = null;
+  /** Optional debug overlay (glTF 2.1 bounding volumes) drawn at the end of the main pass. */
+  overlay: BoundsOverlay | null = null;
 
   // Per-frame properties (set by UI)
   private _time = 0;
@@ -192,6 +195,12 @@ export class RenderEngine {
       } else {
         pass.draw(draw.vertexCount);
       }
+    }
+
+    if (this.overlay?.enabled) {
+      const vp = mat4.create();
+      mat4.multiply(vp, proj, view);
+      this.overlay.draw(pass, vp as Float32Array);
     }
 
     pass.end();

@@ -8,6 +8,8 @@ export interface UIState {
   exposure: number;
   lightDirY: number;
   selectedScene: string;
+  /** Draw glTF 2.1 bounding volumes as a wireframe overlay. */
+  showBounds: boolean;
 }
 
 export type SceneChangeCallback = (scene: string) => void;
@@ -20,6 +22,7 @@ export class UI {
     exposure: 1.0,
     lightDirY: 0.7,
     selectedScene: 'pbr_basic',
+    showBounds: false,
   };
 
   /** Currently loaded materials for the explorer. */
@@ -44,6 +47,10 @@ export class UI {
       this._state.selectedScene = select.value;
       this.onSceneChange?.(select.value);
     });
+
+    // Bounding-volume overlay toggle
+    const boundsToggle = document.getElementById('show-bounds') as HTMLInputElement | null;
+    boundsToggle?.addEventListener('change', () => { this._state.showBounds = boundsToggle.checked; });
 
     // Screenshot button
     const screenshotBtn = document.getElementById('screenshot-btn');

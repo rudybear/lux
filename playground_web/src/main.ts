@@ -6,6 +6,7 @@
  */
 
 import { mat4 } from 'gl-matrix';
+import { BoundsOverlay } from './bounds-overlay';
 import { initWebGPU, type GPUContext } from './gpu-context';
 import { loadShader, type ReflectionJSON } from './shader-loader';
 import { ReflectedPipeline } from './reflected-pipeline';
@@ -301,7 +302,11 @@ async function main() {
     ibl = generateProceduralIBL(device);
   }
 
+  const boundsOverlay = new BoundsOverlay(device, format);
+  engine.overlay = boundsOverlay;
+
   function updateSceneUI(scene: Scene): void {
+    boundsOverlay.setVolumes(scene.boundingVolumes);
     ui.updateSceneInfo({
       meshes: scene.meshes.length,
       materials: scene.materials.length,
@@ -482,6 +487,7 @@ async function main() {
 
     engine.exposure = ui.state.exposure;
     engine.lightDirY = ui.state.lightDirY;
+    boundsOverlay.enabled = ui.state.showBounds;
 
     if (currentSplatRenderer) {
       // Splat rendering: clear + compute preprocess + sort + render
