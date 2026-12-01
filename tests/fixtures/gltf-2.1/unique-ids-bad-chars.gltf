@@ -1,0 +1,90 @@
+{
+  "asset": {
+    "version": "2.1",
+    "generator": "gltf-interactivity gen-gltf21-fixtures",
+    "minVersion": "2.1"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 36,
+      "target": 34962
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC3",
+      "min": [
+        -0.5,
+        -0.5,
+        0
+      ],
+      "max": [
+        0.5,
+        0.5,
+        0
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Triangle",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Root",
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "Child A",
+      "mesh": 0
+    },
+    {
+      "name": "Child B",
+      "mesh": 0,
+      "translation": [
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "uniqueIds": {
+    "bad.id": {
+      "pointer": "/nodes/0"
+    },
+    "ok": {
+      "pointer": "/nodes/1"
+    }
+  },
+  "buffers": [
+    {
+      "byteLength": 36,
+      "uri": "data:application/octet-stream;base64,AAAAvwAAAL8AAAAAAAAAPwAAAL8AAAAAAAAAAAAAAD8AAAAA"
+    }
+  ]
+}

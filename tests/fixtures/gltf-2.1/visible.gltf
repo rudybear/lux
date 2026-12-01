@@ -1,0 +1,150 @@
+{
+  "asset": {
+    "version": "2.1",
+    "generator": "gltf-interactivity gen-gltf21-fixtures",
+    "minVersion": "2.1"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 36,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 36,
+      "byteLength": 12
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 48,
+      "byteLength": 3
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC3",
+      "min": [
+        -0.5,
+        -0.5,
+        0
+      ],
+      "max": [
+        0.5,
+        0.5,
+        0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 3,
+      "type": "SCALAR",
+      "min": [
+        0
+      ],
+      "max": [
+        2
+      ]
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5121,
+      "count": 3,
+      "type": "SCALAR"
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Triangle",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        2,
+        3
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "HiddenParent",
+      "mesh": 0,
+      "visible": false,
+      "children": [
+        1
+      ]
+    },
+    {
+      "name": "VisibleChildOfHidden",
+      "mesh": 0,
+      "visible": true,
+      "translation": [
+        0,
+        1,
+        0
+      ]
+    },
+    {
+      "name": "VisibleRoot",
+      "mesh": 0,
+      "translation": [
+        2,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Blinker",
+      "mesh": 0,
+      "visible": true,
+      "translation": [
+        4,
+        0,
+        0
+      ]
+    }
+  ],
+  "animations": [
+    {
+      "name": "Blink",
+      "samplers": [
+        {
+          "input": 1,
+          "output": 2,
+          "interpolation": "STEP"
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 3,
+            "path": "visible"
+          }
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 52,
+      "uri": "data:application/octet-stream;base64,AAAAvwAAAL8AAAAAAAAAPwAAAL8AAAAAAAAAAAAAAD8AAAAAAAAAAAAAgD8AAABAAQABAA=="
+    }
+  ]
+}

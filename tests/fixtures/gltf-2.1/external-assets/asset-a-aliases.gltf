@@ -1,0 +1,49 @@
+{
+  "asset": {
+    "version": "2.1"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "files": [
+    {
+      "name": "File Ref. to Asset D",
+      "uri": "asset-d.gltf",
+      "mimeType": "model/gltf+json",
+      "aliases": [
+        {
+          "alias": "asset-d.bin",
+          "file": 1
+        }
+      ]
+    },
+    {
+      "name": "Override buffer",
+      "uri": "override.bin",
+      "mimeType": "application/gltf-buffer"
+    }
+  ],
+  "externalAssets": [
+    {
+      "name": "External Asset D",
+      "file": 0
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Root Node",
+      "children": [
+        1
+      ]
+    },
+    {
+      "name": "Node D",
+      "externalAsset": 0
+    }
+  ]
+}

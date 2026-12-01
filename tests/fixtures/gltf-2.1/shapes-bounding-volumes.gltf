@@ -1,0 +1,227 @@
+{
+  "asset": {
+    "version": "2.1",
+    "generator": "gltf-interactivity gen-gltf21-fixtures",
+    "minVersion": "2.1"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 36,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 36,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 84,
+      "byteLength": 24,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 3,
+      "type": "VEC3",
+      "min": [
+        -0.5,
+        -0.5,
+        0
+      ],
+      "max": [
+        0.5,
+        0.5,
+        0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -1,
+        -1,
+        -1
+      ],
+      "max": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5123,
+      "count": 12,
+      "type": "SCALAR"
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Triangle",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "mode": 4
+        }
+      ]
+    },
+    {
+      "name": "Tetrahedron",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 1
+          },
+          "indices": 2,
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "shapes": [
+    {
+      "name": "box",
+      "type": "box",
+      "box": {
+        "size": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "name": "sphere",
+      "type": "sphere",
+      "sphere": {
+        "radius": 0.5
+      }
+    },
+    {
+      "name": "capsule",
+      "type": "capsule",
+      "capsule": {
+        "height": 1,
+        "radiusTop": 0.25,
+        "radiusBottom": 0.5
+      }
+    },
+    {
+      "name": "cylinder",
+      "type": "cylinder",
+      "cylinder": {
+        "height": 2,
+        "radiusTop": 0.5,
+        "radiusBottom": 0.5
+      }
+    },
+    {
+      "name": "plane",
+      "type": "plane",
+      "plane": {
+        "sizeX": 4,
+        "sizeZ": 4
+      }
+    },
+    {
+      "name": "mesh",
+      "type": "mesh",
+      "mesh": {
+        "mesh": 0
+      }
+    },
+    {
+      "name": "convexMesh",
+      "type": "convexMesh",
+      "convexMesh": {
+        "mesh": 1
+      }
+    }
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "BoxVolume",
+      "mesh": 0,
+      "children": [
+        1
+      ],
+      "boundingVolume": {
+        "shape": 0,
+        "translation": [
+          0,
+          0.5,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "SphereVolume",
+      "mesh": 1,
+      "translation": [
+        3,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0.7071068,
+        0,
+        0.7071068
+      ],
+      "scale": [
+        2,
+        2,
+        2
+      ],
+      "boundingVolume": {
+        "shape": 1,
+        "translation": [
+          0,
+          1,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0.3826834,
+          0.9238795
+        ],
+        "scale": [
+          1,
+          2,
+          1
+        ]
+      }
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 108,
+      "uri": "data:application/octet-stream;base64,AAAAvwAAAL8AAAAAAAAAPwAAAL8AAAAAAAAAAAAAAD8AAAAAAACAPwAAgD8AAIA/AACAPwAAgL8AAIC/AACAvwAAgD8AAIC/AACAvwAAgL8AAIA/AAABAAIAAAADAAEAAAACAAMAAQADAAIA"
+    }
+  ]
+}

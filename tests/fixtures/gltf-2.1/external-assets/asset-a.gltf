@@ -1,0 +1,57 @@
+{
+  "asset": {
+    "version": "2.1"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "files": [
+    {
+      "name": "File Ref. to Asset B",
+      "uri": "asset-b.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "name": "File Ref. to Asset C",
+      "uri": "asset-c.glb",
+      "mimeType": "model/gltf-binary"
+    }
+  ],
+  "externalAssets": [
+    {
+      "name": "External Asset 1",
+      "file": 0
+    },
+    {
+      "name": "External Asset 2",
+      "file": 1
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Root Node A1",
+      "children": [
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "Node A1",
+      "externalAsset": 0
+    },
+    {
+      "name": "Node A2",
+      "externalAsset": 0
+    },
+    {
+      "name": "Node A3",
+      "externalAsset": 1
+    }
+  ]
+}

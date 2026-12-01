@@ -1,0 +1,96 @@
+{
+  "asset": {
+    "version": "2.1",
+    "generator": "gltf-interactivity gen-gltf21-fixtures",
+    "minVersion": "2.1"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 24,
+      "byteStride": 8,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 24,
+      "byteLength": 12,
+      "byteStride": 4,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 36,
+      "byteLength": 12,
+      "target": 34962
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5122,
+      "normalized": true,
+      "count": 3,
+      "type": "VEC3",
+      "min": [
+        -32767,
+        -32767,
+        0
+      ],
+      "max": [
+        32767,
+        32767,
+        0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5120,
+      "normalized": true,
+      "count": 3,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5123,
+      "normalized": true,
+      "count": 3,
+      "type": "VEC2"
+    }
+  ],
+  "meshes": [
+    {
+      "name": "QuantizedTriangle",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 48,
+      "uri": "data:application/octet-stream;base64,AYABgAAAAAD/fwGAAAAAAAAA/38AAAAAAAB/AAAAfwAAAH8AAAAAAP//AAAAAP//"
+    }
+  ]
+}
