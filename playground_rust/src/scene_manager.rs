@@ -180,7 +180,7 @@ impl SceneManager {
     /// If the scene has no lights, a default directional light is added.
     pub fn populate_lights_from_gltf(&mut self, gltf_lights: &[crate::gltf_loader::GltfLight]) {
         self.lights.clear();
-        for gl in gltf_lights {
+        for gl in gltf_lights.iter().filter(|l| l.visible) {
             let light_type = match gl.light_type.as_str() {
                 "directional" => 0,
                 "point" => 1,

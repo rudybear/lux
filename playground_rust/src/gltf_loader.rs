@@ -191,6 +191,9 @@ pub struct GltfLight {
     pub outer_cone_angle: f32,
     pub position: Vec3,
     pub direction: Vec3,
+    /// False when every node referencing this light is effectively invisible
+    /// (own visibility AND all ancestors). Updated by `flatten_scene`.
+    pub visible: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +503,29 @@ pub fn flatten_scene(scene: &mut GltfScene) -> Vec<DrawItem> {
         if root < scene.nodes.len() {
             traverse(scene, root, Mat4::IDENTITY, true, &mut items);
         }
+    }
+
+    // A light is visible if no node references it, or any referencing node is
+    // effectively visible (own AND all ancestors).
+    let mut referenced = vec![false; scene.lights.len()];
+    let mut any_visible = vec![false; scene.lights.len()];
+    for ni in 0..scene.nodes.len() {
+        let li = scene.nodes[ni].light_index;
+        if li >= 0 && (li as usize) < scene.lights.len() {
+            let mut eff = true;
+            let mut cur = ni as i32;
+            let mut guard = 0;
+            while cur >= 0 && guard <= scene.nodes.len() {
+                eff &= scene.nodes[cur as usize].visible;
+                cur = scene.nodes[cur as usize].parent;
+                guard += 1;
+            }
+            referenced[li as usize] = true;
+            any_visible[li as usize] |= eff;
+        }
+    }
+    for li in 0..scene.lights.len() {
+        scene.lights[li].visible = !referenced[li] || any_visible[li];
     }
 
     // Extract light positions/directions from node world transforms.
@@ -1877,6 +1903,7 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
                 },
                 position: Vec3::ZERO,
                 direction: Vec3::NEG_Z,
+                visible: true,
             };
             scene.lights.push(glight);
         }
@@ -2200,5 +2227,31 @@ mod gltf21_loader_tests {
         // Node 0 hidden -> only node 1 draws.
         assert!(!scene.nodes[0].visible && scene.nodes[1].visible);
         assert_eq!(flatten_scene(&mut scene).len(), 1);
+    }
+
+    #[test]
+    fn lights_on_invisible_nodes_are_suppressed() {
+        let j = json!({
+            "asset": {"version": "2.0", "minVersion": "2.1"},
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensions": {"KHR_lights_punctual": {"lights": [
+                {"type": "point"}, {"type": "point"}, {"type": "point"}]}},
+            "scene": 0, "scenes": [{"nodes": [0, 2]}],
+            "nodes": [
+                {"visible": false, "children": [1]},
+                {"extensions": {"KHR_lights_punctual": {"light": 0}}},
+                {"extensions": {"KHR_lights_punctual": {"light": 1}}}]
+        });
+        let path = std::env::temp_dir().join(format!("lux_gltf21_light_{}.gltf", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&j).unwrap()).unwrap();
+        let mut scene = load_gltf(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        flatten_scene(&mut scene);
+        assert!(!scene.lights[0].visible, "child of hidden node");
+        assert!(scene.lights[1].visible);
+        assert!(scene.lights[2].visible, "unreferenced light stays visible");
+        let mut sm = crate::scene_manager::SceneManager::new();
+        sm.populate_lights_from_gltf(&scene.lights);
+        assert_eq!(sm.lights.len(), 2);
     }
 }
