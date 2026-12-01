@@ -24,7 +24,7 @@ pub struct GltfVertex {
     pub tangent: [f32; 4],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GltfMesh {
     pub name: String,
     pub vertices: Vec<GltfVertex>,
@@ -166,6 +166,9 @@ pub struct GltfNode {
     /// Own visibility (core `visible` when minVersion >= 2.1, and/or
     /// KHR_node_visibility). Effective visibility also needs all ancestors visible.
     pub visible: bool,
+    /// Core 2.1 `boundingVolume` (box/sphere shape + TRS in node-local space).
+    /// `shape` indexes `GltfScene::shapes`.
+    pub bounding_volume: Option<crate::gltf21::BoundingVolume>,
 }
 
 #[derive(Debug, Clone)]
@@ -432,6 +435,37 @@ pub struct GltfScene {
     pub mesh_primitive_ranges: Vec<(usize, usize)>,
     /// Gaussian splat data from KHR_gaussian_splatting extension (if present).
     pub splat_data: GaussianSplatData,
+    /// Top-level `shapes` of the asset (+ shapes of instantiated external assets,
+    /// appended after them; `BoundingVolume::shape` indexes this vec).
+    pub shapes: Vec<crate::gltf21::GltfShape>,
+    /// `uniqueIds` of the top-level asset: uid -> pointer + typed target.
+    /// Node targets index `nodes`, mesh targets index `mesh_primitive_ranges`.
+    pub unique_ids: std::collections::BTreeMap<String, crate::gltf21::UniqueId>,
+    /// Number of `node.externalAsset` instances instantiated directly by this asset.
+    pub external_asset_instances: usize,
+}
+
+impl GltfScene {
+    /// Look up a unique ID (top-level asset namespace).
+    pub fn find_unique_id(&self, uid: &str) -> Option<&crate::gltf21::UniqueId> {
+        self.unique_ids.get(uid)
+    }
+
+    /// Node a unique ID points at, if it names a node.
+    pub fn node_by_unique_id(&self, uid: &str) -> Option<&GltfNode> {
+        match self.unique_ids.get(uid)?.target {
+            crate::gltf21::UidTarget::Node(i) => self.nodes.get(i),
+            _ => None,
+        }
+    }
+
+    /// Conservative world-space AABB of node `i`'s bounding volume (uses the
+    /// node's current `world_transform`; run `flatten_scene` first).
+    pub fn node_bounding_aabb(&self, i: usize) -> Option<(Vec3, Vec3)> {
+        let n = self.nodes.get(i)?;
+        let bv = n.bounding_volume.as_ref()?;
+        crate::gltf21::bounding_volume_world_aabb(bv, &self.shapes, n.world_transform)
+    }
 }
 
 pub struct DrawItem {
@@ -668,13 +702,25 @@ fn extract_texture(
 /// validation rejects as invalid semantic names).
 ///
 /// The GLB container (v2 and v3), buffers and images are handled by
-/// `crate::gltf21`; the `gltf` crate only ever sees the main JSON. Returns the
-/// raw JSON value as well.
-fn import_without_validation(path: &Path) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>, JsonValue), String> {
-    let file_data = std::fs::read(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let container = crate::gltf21::Container::from_bytes(file_data)
-        .map_err(|e| format!("Failed to parse glTF {}: {}", path.display(), e))?;
+/// `crate::gltf21`; the `gltf` crate only ever sees the main JSON. Accessors
+/// with component types the crate cannot represent (float16/float64/int32/
+/// int64/uint64) are promoted to float32 first. Returns the raw JSON as well.
+fn import_without_validation(
+    file_data: Vec<u8>,
+    base: Option<&Path>,
+    aliases: &crate::gltf21::Aliases,
+    label: &str,
+) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>, JsonValue), String> {
+    let mut container = crate::gltf21::Container::from_bytes(file_data)
+        .map_err(|e| format!("Failed to parse glTF {}: {}", label, e))?;
+    crate::gltf21::validate_21(&container.json)
+        .map_err(|e| format!("Invalid glTF 2.1 asset {}: {}", label, e))?;
+    let mut buffers = crate::gltf21::resolve_buffers(&container, base, aliases)
+        .map_err(|e| format!("Failed to load glTF buffers {}: {}", label, e))?;
+    let promoted = crate::gltf21::promote_extended_accessors(&mut container.json, &mut buffers);
+    if promoted > 0 {
+        container.json_patched = true;
+    }
     let gltf_data = if container.json_patched {
         gltf::Gltf::from_slice_without_validation(&container.json_bytes())
     } else {
@@ -687,19 +733,46 @@ fn import_without_validation(path: &Path) -> Result<(gltf::Document, Vec<gltf::b
             None => gltf::Gltf::from_slice_without_validation(&container.data),
         }
     }
-    .map_err(|e| format!("Failed to parse glTF {}: {}", path.display(), e))?;
-    let base = path.parent();
+    .map_err(|e| format!("Failed to parse glTF {}: {}", label, e))?;
     let document = gltf_data.document;
-    let buffers = crate::gltf21::resolve_buffers(&container, base)
-        .map_err(|e| format!("Failed to load glTF buffers {}: {}", path.display(), e))?;
-    let images = crate::gltf21::import_images(&container, &buffers, base);
+    let images = crate::gltf21::import_images(&container, &buffers, base, aliases);
     Ok((document, buffers, images, container.json))
 }
 
-/// Load a .glb or .gltf file.
+/// Shared state while resolving nested external assets.
+#[derive(Default)]
+struct ExternalCtx {
+    /// Identities of the assets currently being loaded (cycle detection).
+    stack: Vec<String>,
+    /// Fully loaded nested assets keyed by identity + alias signature.
+    cache: std::collections::HashMap<String, std::rc::Rc<GltfScene>>,
+}
+
+const MAX_EXTERNAL_DEPTH: usize = 32;
+
+/// Load a .glb or .gltf file (including any external assets it references).
 pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
+    let file_data = std::fs::read(path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let mut ctx = ExternalCtx::default();
+    ctx.stack.push(
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned(),
+    );
+    load_asset(file_data, path.parent(), &crate::gltf21::Aliases::new(), &mut ctx, false, &path.display().to_string())
+}
+
+/// Load one asset from memory. `nested` = loaded through `node.externalAsset`:
+/// only the default scene's roots are exposed.
+fn load_asset(
+    file_data: Vec<u8>,
+    base: Option<&Path>,
+    aliases: &crate::gltf21::Aliases,
+    ctx: &mut ExternalCtx,
+    nested: bool,
+    label: &str,
+) -> Result<GltfScene, String> {
     let (document, buffers, images, raw_json) =
-        import_without_validation(path)?;
+        import_without_validation(file_data, base, aliases, label)?;
     let raw_gltf: Option<JsonValue> = Some(raw_json);
     let node_own_visible: Vec<bool> = crate::gltf21::own_node_visibility(raw_gltf.as_ref().unwrap());
     let node_effective_visible = crate::gltf21::effective_node_visibility(raw_gltf.as_ref().unwrap());
@@ -722,6 +795,9 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
         root_nodes: Vec::new(),
         mesh_primitive_ranges: Vec::new(),
         splat_data: GaussianSplatData::default(),
+        shapes: crate::gltf21::parse_shapes(raw_gltf.as_ref().unwrap()),
+        unique_ids: crate::gltf21::parse_unique_ids(raw_gltf.as_ref().unwrap()),
+        external_asset_instances: 0,
     };
 
     // --- Materials (with texture extraction) ---
@@ -1019,44 +1095,15 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
     let mut global_max_sh_degree: u32 = 0;
 
     // Helper: read a float accessor by index from the buffer data.
+    // Accessors of any (supported) component type, normalised/quantized values
+    // converted to f32 (float16/float64/int32 were promoted to float32 at import).
     let read_accessor_f32 = |acc_idx: usize| -> Vec<f32> {
-        if let Some(accessor) = document.accessors().nth(acc_idx) {
-            let view = match accessor.view() {
-                Some(v) => v,
-                None => return Vec::new(),
-            };
-            let buf_idx = view.buffer().index();
-            if buf_idx >= buffers.len() {
-                return Vec::new();
-            }
-            let data = &buffers[buf_idx];
-            let offset = view.offset() + accessor.offset();
-            let count = accessor.count();
-            let comp_count = match accessor.dimensions() {
-                gltf::accessor::Dimensions::Scalar => 1,
-                gltf::accessor::Dimensions::Vec2 => 2,
-                gltf::accessor::Dimensions::Vec3 => 3,
-                gltf::accessor::Dimensions::Vec4 => 4,
-                _ => 1,
-            };
-            let stride = view.stride().unwrap_or(comp_count * 4);
-            let mut out = Vec::with_capacity(count * comp_count);
-            for i in 0..count {
-                let base = offset + i * stride;
-                for c in 0..comp_count {
-                    let off = base + c * 4;
-                    if off + 4 <= data.len() {
-                        let val = f32::from_le_bytes([
-                            data[off], data[off + 1], data[off + 2], data[off + 3],
-                        ]);
-                        out.push(val);
-                    }
-                }
-            }
-            out
-        } else {
-            Vec::new()
-        }
+        document
+            .accessors()
+            .nth(acc_idx)
+            .and_then(|accessor| crate::gltf21::read_accessor_floats(&accessor, &buffers))
+            .map(|(v, _)| v)
+            .unwrap_or_default()
     };
 
     // Read a (possibly sparse) accessor as compact (index, value) pairs,
@@ -1678,6 +1725,7 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
             children,
             parent: -1,
             visible: node_own_visible.get(node.index()).copied().unwrap_or(true),
+            bounding_volume: raw_gltf.as_ref().and_then(|j| j.get("nodes")).and_then(|n| n.get(node.index())).and_then(crate::gltf21::parse_bounding_volume),
         });
     }
 
@@ -1692,7 +1740,14 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
     }
 
     // Root nodes
-    if let Some(gltf_scene) = document.default_scene().or_else(|| document.scenes().next()) {
+    // Nested (external) assets attach only their default scene's roots;
+    // without a default scene nothing is attached (spec "External Assets").
+    let root_scene = if nested {
+        document.default_scene()
+    } else {
+        document.default_scene().or_else(|| document.scenes().next())
+    };
+    if let Some(gltf_scene) = root_scene {
         scene.root_nodes = gltf_scene.nodes().map(|n| n.index()).collect();
     }
 
@@ -1909,7 +1964,148 @@ pub fn load_gltf(path: &Path) -> Result<GltfScene, String> {
         }
     }
 
+    // --- External assets (files / externalAssets / node.externalAsset) ---
+    instantiate_external_assets(&mut scene, raw_gltf.as_ref().unwrap(), &buffers, base, aliases, ctx)?;
+
     Ok(scene)
+}
+
+/// Instantiate every `node.externalAsset` of `scene` (an asset described by
+/// `json`/`buffers`): each referencing node gets distinct node copies (plus
+/// per-instance lights/cameras) of the nested asset's default-scene roots as
+/// children. Geometry, materials and shapes of a nested asset are merged once
+/// per parent and shared by all its instances (draw items reference the same
+/// mesh index).
+fn instantiate_external_assets(
+    scene: &mut GltfScene,
+    json: &JsonValue,
+    buffers: &[gltf::buffer::Data],
+    base: Option<&Path>,
+    aliases: &crate::gltf21::Aliases,
+    ctx: &mut ExternalCtx,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    struct Offs { mesh: usize, gmesh: usize, mat: usize, shape: usize }
+    let top_nodes = scene.nodes.len();
+    let mut merged: HashMap<String, Offs> = HashMap::new();
+
+    for ni in 0..top_nodes {
+        let Some(ea) = json["nodes"][ni].get("externalAsset").and_then(|v| v.as_u64()) else { continue };
+        let file_idx = json["externalAssets"][ea as usize]["file"].as_u64().unwrap_or(0) as usize;
+        let src = crate::gltf21::resolve_file(json, buffers, base, aliases, file_idx)?;
+        if ctx.stack.contains(&src.identity) {
+            return Err(format!("external asset cycle detected at files[{}] ({})", file_idx, src.identity));
+        }
+        if ctx.stack.len() >= MAX_EXTERNAL_DEPTH {
+            return Err(format!("external asset nesting deeper than {} (cycle?)", MAX_EXTERNAL_DEPTH));
+        }
+        let child_aliases = crate::gltf21::resolve_aliases(json, buffers, base, aliases, file_idx)?;
+        let key = format!("{}|{}", src.identity, crate::gltf21::aliases_signature(&child_aliases));
+        let child: std::rc::Rc<GltfScene> = if let Some(c) = ctx.cache.get(&key) {
+            c.clone()
+        } else {
+            ctx.stack.push(src.identity.clone());
+            let label = format!("(external asset files[{}])", file_idx);
+            let r = load_asset(src.bytes, src.base.as_deref(), &child_aliases, ctx, true, &label);
+            ctx.stack.pop();
+            let rc = std::rc::Rc::new(r?);
+            ctx.cache.insert(key.clone(), rc.clone());
+            rc
+        };
+        if child.splat_data.has_splats {
+            log::warn!("external asset files[{}] contains Gaussian splats; nested splats are not instantiated", file_idx);
+        }
+
+        // Merge shared data once per unique nested asset.
+        if !merged.contains_key(&key) {
+            let o = Offs {
+                mesh: scene.meshes.len(),
+                gmesh: scene.mesh_primitive_ranges.len(),
+                mat: scene.materials.len(),
+                shape: scene.shapes.len(),
+            };
+            for m in &child.meshes {
+                let mut m = m.clone();
+                m.material_index += o.mat;
+                scene.meshes.push(m);
+            }
+            for &(st, c) in &child.mesh_primitive_ranges {
+                scene.mesh_primitive_ranges.push((st + o.mesh, c));
+            }
+            scene.materials.extend(child.materials.iter().cloned());
+            for sh in &child.shapes {
+                let mut sh = sh.clone();
+                match &mut sh.kind {
+                    crate::gltf21::ShapeKind::Mesh { mesh } | crate::gltf21::ShapeKind::ConvexMesh { mesh } => *mesh += o.gmesh,
+                    _ => {}
+                }
+                scene.shapes.push(sh);
+            }
+            merged.insert(key.clone(), o);
+        }
+        let o = &merged[&key];
+
+        // Copy the subtree(s) below the default scene's roots.
+        let mut order: Vec<usize> = Vec::new();
+        let mut seen = vec![false; child.nodes.len()];
+        let mut stack: Vec<usize> = child.root_nodes.iter().rev().copied().collect();
+        while let Some(i) = stack.pop() {
+            if i >= child.nodes.len() || seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            order.push(i);
+            for &c in child.nodes[i].children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        let first = scene.nodes.len();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for (k, &i) in order.iter().enumerate() {
+            remap.insert(i, first + k);
+        }
+        for &i in &order {
+            let mut n = child.nodes[i].clone();
+            if n.mesh_index >= 0 {
+                n.mesh_index += o.gmesh as i32;
+            }
+            if n.light_index >= 0 {
+                n.light_index = match child.lights.get(n.light_index as usize) {
+                    Some(l) => {
+                        scene.lights.push(l.clone());
+                        (scene.lights.len() - 1) as i32
+                    }
+                    None => -1,
+                };
+            }
+            if n.camera_index >= 0 {
+                n.camera_index = match child.cameras.get(n.camera_index as usize) {
+                    Some(c) => {
+                        scene.cameras.push(c.clone());
+                        (scene.cameras.len() - 1) as i32
+                    }
+                    None => -1,
+                };
+            }
+            if let Some(bv) = n.bounding_volume.as_mut() {
+                bv.shape += o.shape;
+            }
+            n.children = n.children.iter().filter_map(|c| remap.get(c).copied()).collect();
+            n.parent = if child.root_nodes.contains(&i) {
+                ni as i32
+            } else {
+                remap.get(&(n.parent.max(0) as usize)).map(|&p| p as i32).unwrap_or(ni as i32)
+            };
+            scene.nodes.push(n);
+        }
+        for &r in &child.root_nodes {
+            if let Some(&nr) = remap.get(&r) {
+                scene.nodes[ni].children.push(nr);
+            }
+        }
+        scene.external_asset_instances += 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

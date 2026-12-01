@@ -6,6 +6,8 @@
 mod camera;
 mod deferred_renderer;
 pub mod gltf21;
+#[cfg(test)]
+mod gltf21_fixtures_test;
 pub mod gltf_loader;
 mod mesh_renderer;
 mod meshlet;

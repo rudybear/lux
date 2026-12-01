@@ -1463,6 +1463,7 @@ fn render_pbr_scene_bindless(
             cameras: Vec::new(), lights: Vec::new(), root_nodes: Vec::new(),
             mesh_primitive_ranges: Vec::new(),
             splat_data: crate::gltf_loader::GaussianSplatData::default(),
+            shapes: Vec::new(), unique_ids: Default::default(), external_asset_instances: 0,
         };
         scene_manager::build_materials_ssbo(
             device, ctx.allocator_mut(), &default_scene, &dedup, &per_material_textures,
