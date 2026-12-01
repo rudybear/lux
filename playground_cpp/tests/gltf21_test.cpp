@@ -352,6 +352,30 @@ static void runPhase2() {
         CHECK(s.meshes.size() == 1 && near(s.meshes[0].vertices[2].position.z, 9.0f));
     }
 
+    // ---- float16 POSITION + NORMAL + TEXCOORD_0 + TANGENT on one mesh primitive ----
+    {
+        std::vector<uint8_t> h;
+        auto push = [&](std::initializer_list<uint16_t> l) { for (uint16_t v : l) app(h, v); };
+        push({0x0000,0x0000,0x0000, 0x3C00,0x0000,0x0000, 0x0000,0x3C00,0x0000});            // POS (18B)
+        push({0x0000,0x0000,0x3C00, 0x0000,0x0000,0x3C00, 0x0000,0x0000,0x3C00});            // NRM (18B)
+        push({0x0000,0x0000, 0x3C00,0x0000, 0x0000,0x3800});                                  // UV  (12B)
+        push({0x3C00,0x0000,0x0000,0x3C00, 0x3C00,0x0000,0x0000,0x3C00, 0x3C00,0x0000,0x0000,0x3C00}); // TAN (24B)
+        std::string doc = std::string(R"({"asset":{"version":"2.1","minVersion":"2.1"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)")
+            + R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":3}}]}],)"
+            + R"("accessors":[{"bufferView":0,"componentType":5131,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5131,"count":3,"type":"VEC3"},)"
+            + R"({"bufferView":2,"componentType":5131,"count":3,"type":"VEC2"},{"bufferView":3,"componentType":5131,"count":3,"type":"VEC4"}],)"
+            + R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":18},{"buffer":0,"byteOffset":18,"byteLength":18},{"buffer":0,"byteOffset":36,"byteLength":12},{"buffer":0,"byteOffset":48,"byteLength":24}],)"
+            + R"("buffers":[{"byteLength":72,"uri":")" + dataUri("application/octet-stream", h) + R"("}]})";
+        auto s = loadStr(doc);
+        CHECK(s.meshes.size() == 1 && s.meshes[0].vertices.size() == 3 && s.meshes[0].hasTangents);
+        if (s.meshes.size() == 1 && s.meshes[0].vertices.size() == 3) {
+            auto& v = s.meshes[0].vertices;
+            CHECK(near(v[1].position.x, 1.0f) && near(v[0].normal.z, 1.0f));
+            CHECK(near(v[2].uv.y, 0.5f));
+            CHECK(near(v[0].tangent.x, 1.0f) && near(v[0].tangent.w, 1.0f));
+        }
+    }
+
     // ---- external assets: instancing, composition, visibility, lights, sharing ----
     {
         // Child: root node with a mesh child at +x and a point light; translation on root.

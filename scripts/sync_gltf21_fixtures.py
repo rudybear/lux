@@ -29,14 +29,17 @@ def find_fixtures(src: Path) -> Path:
     sys.exit(f"no manifest.json under {src}")
 
 
-def git_head(path: Path) -> str:
+def git_info(path: Path):
+    """-> (commit, repo-relative path of the fixtures dir, dirty flag)."""
+    def git(*a):
+        return subprocess.check_output(["git", "-C", str(path), *a], text=True).strip()
     try:
-        head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-        dirty = subprocess.check_output(
-            ["git", "-C", str(path), "status", "--porcelain", "--", str(path)], text=True).strip()
-        return head + (" (source tree has uncommitted changes)" if dirty else "")
+        head = git("rev-parse", "HEAD")
+        rel = git("rev-parse", "--show-prefix").rstrip("/")
+        dirty = bool(git("status", "--porcelain", "--", "."))
+        return head, rel or ".", dirty
     except Exception:
-        return "unknown"
+        return "unknown", "fixtures/gltf-2.1", False
 
 
 def main() -> int:
@@ -46,7 +49,7 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     src = find_fixtures(Path(args.source).expanduser())
-    commit = git_head(src)
+    commit, rel, dirty = git_info(src)
     if args.check:
         tmp_ok = DEST.is_dir() and trees_equal_ignoring_marker(src, DEST)
         print("up to date" if tmp_ok else "DIFFERS from source")
@@ -54,8 +57,10 @@ def main() -> int:
     if DEST.exists():
         shutil.rmtree(DEST)
     shutil.copytree(src, DEST)
-    (DEST / "SOURCE_COMMIT").write_text(commit + "\nsource: " + str(src) + "\n")
-    print(f"synced {src} -> {DEST} @ {commit}")
+    (DEST / "SOURCE_COMMIT").write_text(f"{commit}\npath: {rel}\n")
+    if dirty:
+        print("warning: source tree has uncommitted changes", file=sys.stderr)
+    print(f"synced {rel} @ {commit} -> {DEST.relative_to(DEST.parent.parent.parent)}")
     return 0
 
 
