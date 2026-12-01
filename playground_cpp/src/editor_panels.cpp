@@ -189,6 +189,10 @@ void EditorPanels::drawNodeTree(const GltfScene& gltfScene, int nodeIndex) {
     if (node.meshIndex >= 0) label += " [Mesh]";
     if (node.cameraIndex >= 0) label += " [Camera]";
     if (node.lightIndex >= 0) label += " [Light]";
+    if (node.externalAsset >= 0) label += " [ExtAsset]";
+    if (node.hasBoundingVolume) label += " [BV]";
+    if (auto uid = gltfScene.nodeUniqueIds.find(nodeIndex); uid != gltfScene.nodeUniqueIds.end())
+        label += " {uid: " + uid->second + "}";   // glTF 2.1 uniqueIds
 
     ImGuiTreeNodeFlags nodeFlags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
     if (node.children.empty()) nodeFlags |= ImGuiTreeNodeFlags_Leaf;
