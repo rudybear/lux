@@ -15,6 +15,18 @@ else()
     find_package(Vulkan REQUIRED)
 endif()
 
+# Optional libwebp: decodes WebP textures (core in glTF 2.1 / EXT_texture_webp).
+# Without it, WebP images are skipped with a warning (stb_image has no WebP).
+find_path(LUX_WEBP_INCLUDE_DIR webp/decode.h)
+find_library(LUX_WEBP_LIBRARY NAMES webp)
+function(lux_enable_webp target)
+    if(LUX_WEBP_INCLUDE_DIR AND LUX_WEBP_LIBRARY)
+        target_compile_definitions(${target} PRIVATE LUX_HAVE_WEBP)
+        target_include_directories(${target} PRIVATE ${LUX_WEBP_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${LUX_WEBP_LIBRARY})
+    endif()
+endfunction()
+
 # Use FetchContent for all dependencies
 include(FetchContent)
 
@@ -98,6 +110,7 @@ if(Vulkan_FOUND)
         src/screenshot.cpp
         src/reflected_pipeline.cpp
         src/gltf_loader.cpp
+        src/gltf21.cpp
         src/mesh_renderer.cpp
         src/meshlet.cpp
         src/splat_renderer.cpp
@@ -110,6 +123,7 @@ if(Vulkan_FOUND)
     )
 
     add_executable(${PROJECT_NAME} ${SOURCES})
+    lux_enable_webp(${PROJECT_NAME})
 
     target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -214,6 +228,7 @@ if(APPLE)
         src/metal_live_reconstruct.cpp
         # Shared files (no Vulkan deps)
         src/gltf_loader.cpp
+        src/gltf21.cpp
         src/meshlet.cpp
         src/camera.cpp
         src/reflected_pipeline.cpp
@@ -251,6 +266,7 @@ if(APPLE)
     )
 
     add_executable(lux-playground-metal ${METAL_SOURCES})
+    lux_enable_webp(lux-playground-metal)
 
     target_include_directories(lux-playground-metal PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -302,4 +318,14 @@ if(APPLE)
     set_target_properties(lux-playground-metal PROPERTIES
         ENABLE_EXPORTS TRUE
     )
+endif()
+
+# Standalone glTF 2.1 loader test (no Vulkan/Metal needed):
+#   cmake -DLUX_BUILD_GLTF21_TEST=ON ... && cmake --build . --target gltf21_test
+option(LUX_BUILD_GLTF21_TEST "Build the standalone glTF 2.1 loader test" OFF)
+if(LUX_BUILD_GLTF21_TEST)
+    add_executable(gltf21_test tests/gltf21_test.cpp src/gltf21.cpp src/gltf_loader.cpp)
+    target_include_directories(gltf21_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/deps)
+    target_link_libraries(gltf21_test PRIVATE glm::glm)
+    lux_enable_webp(gltf21_test)
 endif()

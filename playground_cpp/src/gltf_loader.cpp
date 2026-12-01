@@ -1,4 +1,5 @@
 #include "gltf_loader.h"
+#include "gltf21.h"
 
 #include <algorithm>
 #include <functional>
@@ -9,6 +10,10 @@
 #include <cmath>
 #include <cctype>
 #include <iostream>
+#include <cstdio>
+#ifdef LUX_HAVE_WEBP
+#include <webp/decode.h>
+#endif
 
 // cgltf — single-header glTF parser
 // Define the implementation once in this translation unit.
@@ -29,13 +34,38 @@ static GltfTextureData extractTextureData(const cgltf_texture_view& texView) {
     GltfTextureData result;
     if (!texView.texture || !texView.texture->image) return result;
 
-    const cgltf_image* image = texView.texture->image;
+    // EXT_texture_webp textures may only carry the webp source.
+    const cgltf_image* image = texView.texture->image ? texView.texture->image
+                                                       : texView.texture->webp_image;
+    if (!image) return result;
 
     // Case 1: Image data is embedded in a buffer view (typical for .glb)
     if (image->buffer_view && image->buffer_view->buffer && image->buffer_view->buffer->data) {
         const uint8_t* rawData = static_cast<const uint8_t*>(image->buffer_view->buffer->data)
                                  + image->buffer_view->offset;
         size_t rawSize = image->buffer_view->size;
+
+        // WebP (RIFF....WEBP): core in glTF 2.1, EXT_texture_webp in 2.0. stb_image
+        // has no WebP decoder; use libwebp when built with LUX_HAVE_WEBP.
+        if (rawSize >= 12 && !memcmp(rawData, "RIFF", 4) && !memcmp(rawData + 8, "WEBP", 4)) {
+#ifdef LUX_HAVE_WEBP
+            int w = 0, h = 0;
+            uint8_t* px = WebPDecodeRGBA(rawData, rawSize, &w, &h);
+            if (px) {
+                result.width = w;
+                result.height = h;
+                result.pixels.assign(px, px + size_t(w) * h * 4);
+                WebPFree(px);
+                std::cout << "  [texture] Decoded WebP " << w << "x" << h << std::endl;
+            } else {
+                std::cerr << "  [texture] Failed to decode WebP image" << std::endl;
+            }
+#else
+            std::cerr << "  [texture] WebP image skipped (built without libwebp; "
+                         "configure with libwebp available): texture left empty" << std::endl;
+#endif
+            return result;
+        }
 
         int w = 0, h = 0, channels = 0;
         stbi_uc* decoded = stbi_load_from_memory(rawData, static_cast<int>(rawSize),
@@ -73,6 +103,12 @@ static std::vector<float> readFloatAccessor(const cgltf_accessor* accessor) {
     size_t components = cgltf_num_components(accessor->type);
     result.resize(accessor->count * components);
     cgltf_accessor_unpack_floats(accessor, result.data(), result.size());
+    // Normalized signed ints: spec formula is max(c / MAX, -1); cgltf yields -128/127 < -1.
+    if (accessor->normalized &&
+        (accessor->component_type == cgltf_component_type_r_8 ||
+         accessor->component_type == cgltf_component_type_r_16)) {
+        for (auto& f : result) if (f < -1.0f) f = -1.0f;
+    }
     return result;
 }
 
@@ -516,12 +552,82 @@ static glm::mat4 nodeTransform(const cgltf_node* node) {
 // ===========================================================================
 
 GltfScene loadGltf(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("Failed to parse glTF: " + path);
+    std::streamsize sz = f.tellg();
+    f.seekg(0);
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    if (sz > 0 && !f.read(reinterpret_cast<char*>(bytes.data()), sz))
+        throw std::runtime_error("Failed to read glTF: " + path);
+    return loadGltfFromMemory(bytes.data(), bytes.size(), path);
+}
+
+GltfScene loadGltfFromMemory(const uint8_t* bytes, size_t size, const std::string& path) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
 
-    cgltf_result result = cgltf_parse_file(&options, path.c_str(), &data);
+    // Keeps the GLBv3 blob alive for the lifetime of `data` (cgltf buffers/JSON
+    // point into it).
+    Gltf21Glb glb3;
+    std::vector<uint8_t> holder;
+
+    const int glbVersion = gltf21GlbVersion(bytes, size);
+    cgltf_result result;
+    if (glbVersion == 3) {
+        holder.assign(bytes, bytes + size);
+        if (!gltf21ParseGlbV3(std::move(holder), glb3))
+            throw std::runtime_error("Failed to parse GLBv3: " + glb3.error);
+        const auto& jc = glb3.chunks[glb3.mainJson];
+        result = cgltf_parse(&options, glb3.blob.data() + jc.offset, jc.length, &data);
+    } else {
+        // GLBv2 / .gltf: unchanged cgltf path. Keep a copy: cgltf points into the input.
+        holder.assign(bytes, bytes + size);
+        result = cgltf_parse(&options, holder.data(), holder.size(), &data);
+    }
     if (result != cgltf_result_success) {
         throw std::runtime_error("Failed to parse glTF: " + path);
+    }
+
+    Gltf21Meta meta;
+    if (!gltf21ParseMeta(data->json, data->json_size, meta)) {
+        std::cerr << "[warn] glTF 2.1 pre-pass could not re-read JSON; 2.1 core properties ignored" << std::endl;
+    }
+    const bool gltf21 = meta.atLeast21;
+
+    if (glbVersion == 3) {
+        // Assign GLB-stored buffers from chunks (explicit buffer.chunk, or the
+        // implicit BIN chunk at chunk index 1 for buffer 0).
+        for (size_t bi = 0; bi < data->buffers_count; bi++) {
+            int chunk = bi < meta.bufferChunk.size() ? meta.bufferChunk[bi] : -1;
+            bool hasUri = bi < meta.bufferHasUri.size() && meta.bufferHasUri[bi];
+            if (chunk < 0) {
+                if (hasUri) continue;
+                if (bi != 0) {
+                    std::cerr << "[warn] buffer " << bi << " has neither chunk nor uri; data undefined" << std::endl;
+                    continue;
+                }
+                if (glb3.chunks.size() < 2 || glb3.chunks[1].type != kGlbChunkBin) {
+                    cgltf_free(data);
+                    throw std::runtime_error("GLBv3: buffer 0 implicitly needs a BIN chunk at chunk index 1");
+                }
+                chunk = 1;
+            }
+            if (chunk >= static_cast<int>(glb3.chunks.size())) {
+                cgltf_free(data);
+                throw std::runtime_error("GLBv3: buffer.chunk index out of range");
+            }
+            const auto& ch = glb3.chunks[chunk];
+            if (ch.encoding != 0) {
+                cgltf_free(data);
+                throw std::runtime_error("GLBv3: buffer references chunk with unknown chunkEncoding");
+            }
+            if (ch.length < data->buffers[bi].size) {
+                cgltf_free(data);
+                throw std::runtime_error("GLBv3: chunk shorter than buffer.byteLength");
+            }
+            data->buffers[bi].data = glb3.blob.data() + ch.offset;
+            data->buffers[bi].data_free_method = cgltf_data_free_method_none;
+        }
     }
 
     result = cgltf_load_buffers(&options, data, path.c_str());
@@ -531,6 +637,7 @@ GltfScene loadGltf(const std::string& path) {
     }
 
     GltfScene scene;
+    scene.gltf21 = gltf21;
 
     // --- Materials ---
     for (size_t i = 0; i < data->materials_count; i++) {
@@ -645,6 +752,10 @@ GltfScene loadGltf(const std::string& path) {
         }
         if (mat.has_emissive_strength) {
             gmat.emissiveStrength = mat.emissive_strength.emissive_strength;
+        } else if (gltf21 && i < meta.materialEmissiveStrength.size() &&
+                   meta.materialEmissiveStrength[i] >= 0.0f) {
+            // glTF 2.1 core material.emissiveStrength (same state as the KHR extension)
+            gmat.emissiveStrength = meta.materialEmissiveStrength[i];
         }
         if (mat.unlit) {
             gmat.isUnlit = true;
@@ -686,13 +797,36 @@ GltfScene loadGltf(const std::string& path) {
             const cgltf_accessor* uvAccessor = nullptr;
             const cgltf_accessor* tangentAccessor = nullptr;
 
+            // The vertex format carries a single UV set. glTF 2.1 allows gaps
+            // (e.g. TEXCOORD_1 without TEXCOORD_0): prefer the set the material's
+            // textures use, else set 0, else the lowest set present.
+            int wantedSet = 0;
+            if (prim.material) {
+                const auto& pm = *prim.material;
+                const cgltf_texture_view* views[] = {
+                    &pm.pbr_metallic_roughness.base_color_texture, &pm.normal_texture,
+                    &pm.pbr_metallic_roughness.metallic_roughness_texture,
+                    &pm.emissive_texture, &pm.occlusion_texture};
+                for (auto* tv : views) if (tv->texture) { wantedSet = tv->texcoord; break; }
+            }
+            const cgltf_accessor* uvWanted = nullptr;
+            const cgltf_accessor* uvLowest = nullptr;
+            int uvLowestIdx = 1 << 30;
+
             for (size_t ai = 0; ai < prim.attributes_count; ai++) {
                 auto& attr = prim.attributes[ai];
                 if (attr.type == cgltf_attribute_type_position) posAccessor = attr.data;
                 else if (attr.type == cgltf_attribute_type_normal) normAccessor = attr.data;
-                else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) uvAccessor = attr.data;
+                else if (attr.type == cgltf_attribute_type_texcoord) {
+                    if (attr.index == 0) uvAccessor = attr.data;
+                    if (attr.index == wantedSet) uvWanted = attr.data;
+                    if (attr.index < uvLowestIdx) { uvLowestIdx = attr.index; uvLowest = attr.data; }
+                }
                 else if (attr.type == cgltf_attribute_type_tangent) tangentAccessor = attr.data;
             }
+
+            if (uvWanted) uvAccessor = uvWanted;
+            else if (!uvAccessor) uvAccessor = uvLowest;
 
             if (!posAccessor) continue;
 
@@ -1300,6 +1434,12 @@ GltfScene loadGltf(const std::string& path) {
         gnode.worldTransform = glm::mat4(1.0f);
         gnode.meshIndex = node.mesh ? static_cast<int>(cgltf_mesh_index(data, node.mesh)) : -1;
         gnode.cameraIndex = node.camera ? static_cast<int>(cgltf_camera_index(data, node.camera)) : -1;
+        {
+            bool vis = true;
+            if (gltf21 && ni < meta.nodeVisibleCore.size() && meta.nodeVisibleCore[ni] == 0) vis = false;
+            if (ni < meta.nodeVisibleKhr.size() && meta.nodeVisibleKhr[ni] == 0) vis = false;
+            gnode.visible = vis;
+        }
 
         if (node.light) {
             // Find light index by matching pointer into data->lights array
@@ -1324,6 +1464,29 @@ GltfScene loadGltf(const std::string& path) {
             if (child >= 0 && child < static_cast<int>(scene.nodes.size())) {
                 scene.nodes[child].parent = static_cast<int>(i);
             }
+        }
+    }
+
+    // glTF 2.1 animation channels targeting node `visible` (STEP, uint8 SCALAR output)
+    if (gltf21) {
+        for (const auto& vc : meta.visibilityChannels) {
+            if (vc.node < 0 || vc.node >= static_cast<int>(data->nodes_count)) continue;
+            if (vc.inputAccessor >= static_cast<int>(data->accessors_count) ||
+                vc.outputAccessor >= static_cast<int>(data->accessors_count)) continue;
+            const cgltf_accessor* in = &data->accessors[vc.inputAccessor];
+            const cgltf_accessor* out = &data->accessors[vc.outputAccessor];
+            if (out->component_type != cgltf_component_type_r_8u || out->type != cgltf_type_scalar) continue;
+            VisibilityTrack t;
+            t.node = vc.node;
+            t.times = readFloatAccessor(in);
+            t.values.resize(out->count);
+            for (size_t k = 0; k < out->count; k++) {
+                cgltf_uint u = 0;
+                cgltf_accessor_read_uint(out, k, &u, 1);
+                t.values[k] = static_cast<uint8_t>(u);
+            }
+            if (!t.times.empty() && t.times.size() == t.values.size())
+                scene.visibilityTracks.push_back(std::move(t));
         }
     }
 
@@ -1579,6 +1742,14 @@ GltfScene loadGltf(const std::string& path) {
                 }
             }
         }
+
+        // Splats attached to effectively-invisible nodes: zero their opacity (logit space
+        // at this point). Static snapshot; animated `visible` is not applied to splats.
+        for (const auto& info : splatPrimInfos) {
+            if (info.nodeIndex < 0 || isNodeEffectivelyVisible(scene, info.nodeIndex)) continue;
+            size_t endS = std::min(info.startSplat + info.splatCount, scene.splat_data.opacities.size());
+            for (size_t si = info.startSplat; si < endS; si++) scene.splat_data.opacities[si] = -30.0f;
+        }
     }
 
     // --- Cameras ---
@@ -1623,15 +1794,35 @@ GltfScene loadGltf(const std::string& path) {
     return scene;
 }
 
+bool isNodeEffectivelyVisible(const GltfScene& scene, int nodeIndex) {
+    int guard = 0;
+    for (int n = nodeIndex; n >= 0 && n < static_cast<int>(scene.nodes.size()); n = scene.nodes[n].parent) {
+        if (!scene.nodes[n].visible) return false;
+        if (++guard > static_cast<int>(scene.nodes.size())) break;  // cycle guard
+    }
+    return true;
+}
+
+void applyVisibilityAnimation(GltfScene& scene, float t) {
+    for (const auto& tr : scene.visibilityTracks) {
+        if (tr.node < 0 || tr.node >= static_cast<int>(scene.nodes.size()) || tr.times.empty()) continue;
+        // STEP: value of the last keyframe with time <= t (first keyframe before the start)
+        size_t k = 0;
+        for (size_t i = 0; i < tr.times.size(); i++) if (tr.times[i] <= t) k = i;
+        scene.nodes[tr.node].visible = tr.values[k] != 0;
+    }
+}
+
 std::vector<DrawItem> flattenScene(GltfScene& scene) {
     std::vector<DrawItem> items;
 
-    std::function<void(int, const glm::mat4&)> traverse =
-        [&](int nodeIdx, const glm::mat4& parentWorld) {
+    std::function<void(int, const glm::mat4&, bool)> traverse =
+        [&](int nodeIdx, const glm::mat4& parentWorld, bool parentVisible) {
             auto& node = scene.nodes[nodeIdx];
             node.worldTransform = parentWorld * node.localTransform;
+            const bool visible = parentVisible && node.visible;
 
-            if (node.meshIndex >= 0) {
+            if (visible && node.meshIndex >= 0) {
                 size_t mi = static_cast<size_t>(node.meshIndex);
                 if (mi < scene.meshPrimitiveRanges.size()) {
                     auto [start, count] = scene.meshPrimitiveRanges[mi];
@@ -1663,7 +1854,7 @@ std::vector<DrawItem> flattenScene(GltfScene& scene) {
 
             for (int child : node.children) {
                 if (child >= 0 && child < static_cast<int>(scene.nodes.size())) {
-                    traverse(child, node.worldTransform);
+                    traverse(child, node.worldTransform, visible);
                 }
             }
         };
@@ -1671,7 +1862,7 @@ std::vector<DrawItem> flattenScene(GltfScene& scene) {
     glm::mat4 identity(1.0f);
     for (int root : scene.rootNodes) {
         if (root >= 0 && root < static_cast<int>(scene.nodes.size())) {
-            traverse(root, identity);
+            traverse(root, identity, true);
         }
     }
 

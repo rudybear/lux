@@ -63,6 +63,7 @@ add_library(lux_android_perf SHARED
     # --- Reused-by-reference lux Vulkan splat pipeline (playground_cpp/src) ---
     "${PGCPP}/src/splat_renderer.cpp"
     "${PGCPP}/src/gltf_loader.cpp"
+    "${PGCPP}/src/gltf21.cpp"
     "${PGCPP}/src/scene_manager.cpp"
     "${PGCPP}/src/scene.cpp"
     "${PGCPP}/src/camera.cpp"

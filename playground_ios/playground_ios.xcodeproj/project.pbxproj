@@ -15,6 +15,7 @@
 		F1E497534FF9459591D4052B /* metal_scene.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 306C4BC2551A458D93DCB8C1 /* metal_scene.cpp */; };
 		D12A5C5F6DEC41619E0B590D /* metal_scene_manager.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D8C67E462510421F87CDC06D /* metal_scene_manager.cpp */; };
 		C340CDD9B8684665A236D7A1 /* gltf_loader.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 02D0DF59929D4E30824907A5 /* gltf_loader.cpp */; };
+		21A21A21A21A21A21A21A210 /* gltf21.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 21A21A21A21A21A21A21A211 /* gltf21.cpp */; };
 		8A76AEF63D9844A1948E6C03 /* camera.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2931BA2D4E6D4815BABEFB04 /* camera.cpp */; };
 		3137A4468628433AB00F9F4C /* metal_splat_renderer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 274DC28B2B584C0BA27DF22A /* metal_splat_renderer.cpp */; };
 		C6D4BAF57470485A95F7A8BC /* dlss_io.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A9958BFDFFEB4B25A7DB62B2 /* dlss_io.cpp */; };
@@ -63,6 +64,7 @@
 		306C4BC2551A458D93DCB8C1 /* metal_scene.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = metal_scene.cpp; path = ../playground_cpp/src/metal_scene.cpp; sourceTree = "<group>"; };
 		D8C67E462510421F87CDC06D /* metal_scene_manager.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = metal_scene_manager.cpp; path = ../playground_cpp/src/metal_scene_manager.cpp; sourceTree = "<group>"; };
 		02D0DF59929D4E30824907A5 /* gltf_loader.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = gltf_loader.cpp; path = ../playground_cpp/src/gltf_loader.cpp; sourceTree = "<group>"; };
+		21A21A21A21A21A21A21A211 /* gltf21.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = gltf21.cpp; path = ../playground_cpp/src/gltf21.cpp; sourceTree = "<group>"; };
 		2931BA2D4E6D4815BABEFB04 /* camera.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = camera.cpp; path = ../playground_cpp/src/camera.cpp; sourceTree = "<group>"; };
 		274DC28B2B584C0BA27DF22A /* metal_splat_renderer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = metal_splat_renderer.cpp; path = ../playground_cpp/src/metal_splat_renderer.cpp; sourceTree = "<group>"; };
 		A9958BFDFFEB4B25A7DB62B2 /* dlss_io.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = dlss_io.cpp; path = ../playground_cpp/src/dlss_io.cpp; sourceTree = "<group>"; };
@@ -162,6 +164,7 @@
 				306C4BC2551A458D93DCB8C1 /* metal_scene.cpp */,
 				D8C67E462510421F87CDC06D /* metal_scene_manager.cpp */,
 				02D0DF59929D4E30824907A5 /* gltf_loader.cpp */,
+				21A21A21A21A21A21A21A211 /* gltf21.cpp */,
 				2931BA2D4E6D4815BABEFB04 /* camera.cpp */,
 				274DC28B2B584C0BA27DF22A /* metal_splat_renderer.cpp */,
 				A9958BFDFFEB4B25A7DB62B2 /* dlss_io.cpp */,
@@ -297,6 +300,7 @@
 				F1E497534FF9459591D4052B /* metal_scene.cpp in Sources */,
 				D12A5C5F6DEC41619E0B590D /* metal_scene_manager.cpp in Sources */,
 				C340CDD9B8684665A236D7A1 /* gltf_loader.cpp in Sources */,
+				21A21A21A21A21A21A21A210 /* gltf21.cpp in Sources */,
 				8A76AEF63D9844A1948E6C03 /* camera.cpp in Sources */,
 				3137A4468628433AB00F9F4C /* metal_splat_renderer.cpp in Sources */,
 				C6D4BAF57470485A95F7A8BC /* dlss_io.cpp in Sources */,

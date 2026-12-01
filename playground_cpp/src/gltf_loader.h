@@ -105,6 +105,17 @@ struct GltfNode {
     int lightIndex = -1;
     std::vector<int> children;
     int parent = -1;
+    // Own visibility (glTF 2.1 core `visible` [gated on asset.minVersion >= 2.1]
+    // AND KHR_node_visibility). Effective visibility = own && all ancestors.
+    // Hides the node's meshes (and its subtree's); cameras/lights are unaffected.
+    bool visible = true;
+};
+
+// glTF 2.1 animation channel targeting a node's `visible` (STEP, uint8 output).
+struct VisibilityTrack {
+    int node = -1;
+    std::vector<float> times;
+    std::vector<uint8_t> values;  // nonzero = visible
 };
 
 struct GltfCamera {
@@ -245,6 +256,10 @@ struct GltfScene {
     std::vector<std::pair<size_t, size_t>> meshPrimitiveRanges;
     // KHR_gaussian_splatting data (populated when extension is present)
     GaussianSplatData splat_data;
+    // asset.minVersion >= 2.1 (enables 2.1 core features without extensions)
+    bool gltf21 = false;
+    // glTF 2.1 `visible` animation channels (call applyVisibilityAnimation per frame)
+    std::vector<VisibilityTrack> visibilityTracks;
 };
 
 struct DrawItem {
@@ -268,6 +283,18 @@ struct DrawRange {
  * Requires cgltf.h to be available in the include path.
  */
 GltfScene loadGltf(const std::string& path);
+
+/**
+ * Load from an in-memory .glb (GLBv2 or GLBv3) or .gltf JSON blob. `basePath`
+ * is used to resolve external buffer URIs (may be empty). Throws on failure.
+ */
+GltfScene loadGltfFromMemory(const uint8_t* data, size_t size, const std::string& basePath = "");
+
+/** True if the node and all its ancestors are visible. */
+bool isNodeEffectivelyVisible(const GltfScene& scene, int nodeIndex);
+
+/** Evaluate STEP `visible` animation tracks at `timeSeconds` and write GltfNode::visible. */
+void applyVisibilityAnimation(GltfScene& scene, float timeSeconds);
 
 /**
  * Traverse the scene graph and produce a flat draw list sorted by material.
